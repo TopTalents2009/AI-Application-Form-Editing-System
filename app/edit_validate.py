@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from .form_reqs import char_count, resolve_limit
-from .hj_form import is_hj_app, remap_hj_section, remap_qm_section
+from .hj_form import is_hj_app, remap_hj_section, remap_qm_section, qm_work_plan_span
 
 # 只认表格行号「论文1 / 项目 2」，不认成果汇总里的「项目4项、论文4篇、专利7项」
 _ITEM_MARK = re.compile(r"(?:论文|项目|专利|论著)\s*\d+(?!\s*[项篇个件次])", re.I)
@@ -48,6 +48,21 @@ _QUESTION_ONLY = re.compile(r"是不是|相当于.*[？?]|是否.*[？?]|吗[？
 _DIRECTIVE = re.compile(
     r"修改|改为|替换|补充|增加|删除|重写|拆分|统一|规范|细化|贴合|调整|删除|写成",
     re.I,
+)
+_REWRITE_QUESTION = re.compile(
+    r"合适吗|怎么会|不妥当|叙述混乱|不通顺|对口吗|语病|理顺|"
+    r"改写职责|弱化.{0,8}系统研发|"
+    r"专业方向不符|专业写的不对|系统优化|探测算法",
+    re.I,
+)
+_TITLE_GROUPS = (
+    ("chief", re.compile(r"首席研究员|首席科学家|Chief Researcher|Chief Scientist", re.I)),
+    ("assoc", re.compile(r"副教授|Associate Professor", re.I)),
+    ("asst_prof", re.compile(r"助理教授|Assistant Professor", re.I)),
+    ("fellow", re.compile(r"研究助理|Research Fellow|Research Assistant", re.I)),
+    ("lect", re.compile(r"讲师|Lecturer", re.I)),
+    ("ceo", re.compile(r"CEO|首席执行官", re.I)),
+    ("coo", re.compile(r"COO|首席运营官", re.I)),
 )
 def _norm_sid(s) -> str:
     return re.sub(r"[^a-zA-Z0-9]", "", str(s or "")).upper()
@@ -199,36 +214,85 @@ def try_split_merged_edit(edit: dict, app_text: str) -> list[dict]:
     return new_edits
 
 
+def _clause_blob(edit: dict) -> str:
+    return str((edit or {}).get("opinion") or "") + str((edit or {}).get("clause") or "")
+
+
+def _clauses_similar_for_collapse(a: dict, b: dict) -> bool:
+    """定位原文已经相同之后：抽取条款也相似/重合才合并。栏目不同不合并。"""
+    from .manual_fill import year_template_field
+
+    fa = year_template_field(_clause_blob(a))
+    fb = year_template_field(_clause_blob(b))
+    if fa and fb:
+        return fa == fb
+    oa = _norm_find(_clause_blob(a))
+    ob = _norm_find(_clause_blob(b))
+    if not oa or not ob:
+        return True
+    return oa == ob or oa in ob or ob in oa or oa[:48] == ob[:48]
+
+
+def _find_collapse_key(s) -> str:
+    t = re.sub(r"\s+", "", str(s or ""))
+    t = re.sub(r"^（[一二三四五六七八九十]）", "", t)
+    t = re.sub(r"^[一二三四五六七八九十]、", "", t)
+    return t
+
+
+def _year_fields_block_merge(a: dict, b: dict) -> bool:
+    """年转模板不同栏目（回国前职务 vs 基本情况）即使 find 被误绑在一起也不合并。"""
+    from .manual_fill import year_template_field
+
+    fa = year_template_field(_clause_blob(a))
+    fb = year_template_field(_clause_blob(b))
+    return bool(fa and fb and fa != fb)
+
+
 def collapse_duplicate_find_edits(edits: list) -> tuple[list, list[str]]:
-    """同一改前摘录被拆成多条（成果汇总「项目4项/论文4篇」）时合并为一条。"""
+    """意见条款可以多行重复；同一段定位原文必须收成一条。"""
     out: list = []
     issues: list[str] = []
-    seen: dict[str, dict] = {}
+    groups: dict[str, list] = {}
     merged = 0
     for e in edits or []:
         if not isinstance(e, dict):
             continue
-        key = str(e.get("_k") or "").strip() or _norm_find(e.get("find"))
+        key = _find_collapse_key(e.get("find"))
         if not key:
             out.append(e)
             continue
-        prev = seen.get(key)
-        if prev is None:
+        bucket = groups.setdefault(key, [])
+        matched = None
+        for prev in bucket:
+            if _year_fields_block_merge(prev, e):
+                continue
+            same_cid = _norm_sid(prev.get("clauseId")) and (
+                _norm_sid(prev.get("clauseId")) == _norm_sid(e.get("clauseId"))
+            )
+            if _title_conflict_pair(prev, e) and not same_cid:
+                continue
+            matched = prev
+            break
+        if matched is None:
             ne = dict(e)
-            seen[key] = ne
+            bucket.append(ne)
             out.append(ne)
             continue
         merged += 1
-        gem = str(e.get("opinionGemini") or prev.get("opinionGemini") or "")
-        if len(str(e.get("find") or "")) > len(str(prev.get("find") or "")):
-            prev["find"] = e.get("find")
+        gem = str(e.get("opinionGemini") or matched.get("opinionGemini") or "")
+        if len(str(e.get("find") or "")) > len(str(matched.get("find") or "")):
+            matched["find"] = e.get("find")
         for cand in (str(e.get("replace") or ""), gem):
-            if len(cand) > len(str(prev.get("replace") or "")):
-                prev["replace"] = cand
+            if len(cand) > len(str(matched.get("replace") or "")):
+                matched["replace"] = cand
         if gem:
-            prev["opinionGemini"] = gem
+            matched["opinionGemini"] = gem
+        cid = str(e.get("clauseId") or "")
+        if cid and not matched.get("clauseId"):
+            matched["clauseId"] = cid
     if merged:
-        issues.append("【重复锚点】同一改前摘录的 %d 条拆分编辑已合并为 1 条" % (merged + 1))
+        issues.append("【重复锚点】同一段定位原文的 %d 条已合并" % (merged + 1))
     return out, issues
 
 
@@ -368,9 +432,91 @@ def _clause_by_id(clauses: list) -> dict:
     return out
 
 
+def _title_groups_of(text: str) -> set[str]:
+    raw = str(text or "")
+    return {name for name, pat in _TITLE_GROUPS if pat.search(raw)}
+
+
+def _title_conflict_pair(a: dict, b: dict) -> bool:
+    ga = _title_groups_of(str((a or {}).get("replace") or ""))
+    gb = _title_groups_of(str((b or {}).get("replace") or ""))
+    if not ga or not gb:
+        return False
+    return ga != gb
+
+
+def flag_title_conflicts(edits: list) -> tuple[list, list[str]]:
+    """同一原文两套职务改写并存，标记冲突，不自动确认。"""
+    issues: list[str] = []
+    items = [e for e in (edits or []) if isinstance(e, dict)]
+    for i, a in enumerate(items):
+        fa = _norm_find(a.get("find"))
+        if not fa:
+            continue
+        for b in items[i + 1 :]:
+            fb = _norm_find(b.get("find"))
+            if not fb:
+                continue
+            overlap = fa == fb or (len(fa) >= 8 and len(fb) >= 8 and (fa in fb or fb in fa))
+            if not overlap or not _title_conflict_pair(a, b):
+                continue
+            a["conflict"] = True
+            b["conflict"] = True
+            a["conflictWith"] = str(b.get("clauseId") or b.get("clause") or "")[:40]
+            b["conflictWith"] = str(a.get("clauseId") or a.get("clause") or "")[:40]
+    n = sum(1 for e in items if e.get("conflict"))
+    if n:
+        issues.append(
+            "【职务冲突】%d 条编辑指向同一原文但职务不同，已保留两行并取消自动确认，请人工勾选其一"
+            % n
+        )
+    return items, issues
+
+
+def _protect_rewrite_question(edit: dict, clauses: list | None = None) -> bool:
+    """领域/叙述类疑问必须留到 realize，禁止当空改丢掉。"""
+    if not isinstance(edit, dict):
+        return False
+    cid = _norm_sid(edit.get("clauseId") or "")
+    clause = _clause_by_id(clauses or []).get(cid, {})
+    blob = _opinion_blob(edit, clause)
+    if _REWRITE_QUESTION.search(blob):
+        return True
+    if re.search(r"脑科学|所属前沿领域", blob) and re.search(r"合适|匹配|对口|光学仪器", blob):
+        return True
+    if re.search(r"生物医药|所属技术领域", blob) and re.search(r"不妥当|妥当|专长", blob):
+        return True
+    return False
+
+
+def drop_noop_edits(edits: list, clauses: list | None = None) -> tuple[list, list[str]]:
+    """修改前=修改后的空改（修改前正文当条款）直接丢掉。"""
+    out: list = []
+    issues: list[str] = []
+    for i, e in enumerate(edits or [], 1):
+        if not isinstance(e, dict):
+            continue
+        if e.get("manualFill") or e.get("conflict"):
+            out.append(e)
+            continue
+        find, rep = str(e.get("find") or ""), str(e.get("replace") or "")
+        if find and _norm_find(find) == _norm_find(rep):
+            if _protect_rewrite_question(e, clauses):
+                out.append(e)
+                continue
+            issues.append("【无改动】第 %d 条修改前与修改后相同，已剔除（修改前只作定位）" % i)
+            continue
+        out.append(e)
+    return out, issues
+
+
 def is_question_only_opinion(opinion: str) -> bool:
     op = str(opinion or "").strip()
-    if not op or _DIRECTIVE.search(op):
+    if not op:
+        return False
+    if _REWRITE_QUESTION.search(op):
+        return False
+    if _DIRECTIVE.search(op):
         return False
     # 「单位是？」是补经费单位（万元），不是核对类疑问
     if re.search(r"单位是", op) and not re.search(r"是不是|是否等于", op):
@@ -405,11 +551,14 @@ def filter_question_only_edits(edits: list, clauses: list) -> tuple[list, list[s
             issues.append(
                 "【疑问式意见·已剔除】" + (cid or "?") + "："
                 + str(c.get("clause") or e.get("clause") or "")[:40]
-                + "（核对类问题不自动改正文，请人工确认或写 leftovers）"
+                + "（纯核对类问题不自动改正文；领域/职责不匹配类须改写）"
             )
             continue
         kept.append(e)
     return kept, issues
+
+
+_CONTENT_WORD = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]{2,}")
 
 
 def _heading_core(s: str) -> str:
@@ -418,8 +567,35 @@ def _heading_core(s: str) -> str:
     return re.sub(r"[\s（）()【】\[\]]+", "", s)
 
 
+def _numbered_heading_parts(s: str) -> tuple[str, str] | None:
+    """编号小标题「一、/（一）」的标题核 + 其后正文。对不上编号标题则 None。"""
+    text = str(s or "").strip()
+    if not text:
+        return None
+    lines = text.splitlines()
+    first = lines[0].strip()
+    m = _HEAD_PREFIX.match(first)
+    if not m:
+        return None
+    after = first[m.end():].strip()
+    if not after:
+        return None
+    bits = re.split(r"[\s\u3000|｜]+", after, maxsplit=1)
+    title = bits[0].strip()
+    same_body = bits[1].strip() if len(bits) > 1 else ""
+    core = re.sub(r"[\s（）()【】\[\]]+", "", title)
+    if len(core) < 2 or len(core) > 24:
+        return None
+    body = "\n".join([x for x in (same_body, "\n".join(lines[1:])) if x]).strip()
+    return core, body
+
+
+def _content_tokens(s: str) -> set[str]:
+    return set(_CONTENT_WORD.findall(str(s or "")))
+
+
 def is_heading_only_edit(edit: dict) -> bool:
-    """只改了「一、标题」↔「（一）标题」这类小标题，正文没有实质改写。"""
+    """只拦「一、标题」↔「（一）标题」互换；正文有实词替换则放过。"""
     if not isinstance(edit, dict):
         return False
     find = str(edit.get("find") or "").strip()
@@ -429,33 +605,117 @@ def is_heading_only_edit(edit: dict) -> bool:
     op = str(edit.get("opinion") or "") + str(edit.get("clause") or "")
     if _HEADING_RENAME_OP.search(op):
         return False
-    cf, cr = _heading_core(find), _heading_core(rep)
-    if len(cf) < 4 or len(cr) < 4:
+    fp = _numbered_heading_parts(find)
+    rp = _numbered_heading_parts(rep)
+    if not fp or not rp:
         return False
+    cf, fb = fp
+    cr, rb = rp
     if not (cf == cr or cf in cr or cr in cf):
         return False
-    find_body = "\n".join(find.splitlines()[1:]).strip()
-    rep_body = "\n".join(rep.splitlines()[1:]).strip()
-    extra = abs(len(re.sub(r"\s+", "", rep_body)) - len(re.sub(r"\s+", "", find_body)))
-    if extra >= 24:
-        return False
-    if abs(len(re.sub(r"\s+", "", rep)) - len(re.sub(r"\s+", "", find))) >= 40 and len(rep) > 40:
+    if _content_tokens(fb) != _content_tokens(rb):
         return False
     return True
 
 
-def filter_heading_only_edits(edits: list) -> tuple[list, list[str]]:
+def _opinion_blob(edit: dict, clause: dict | None = None) -> str:
+    c = clause or {}
+    return (
+        str(edit.get("opinion") or "")
+        + str(edit.get("clause") or "")
+        + str(c.get("opinion") or "")
+        + str(c.get("clause") or "")
+    )
+
+
+def _is_short_label_swap(edit: dict) -> bool:
+    """只换了「脑科学」这类短勾选项/栏目标题，没有改正文。"""
+    find = str(edit.get("find") or "").strip()
+    rep = str(edit.get("replace") or "").strip()
+    if not find or not rep or find == rep:
+        return False
+    if "\n" in find or "\n" in rep:
+        return False
+    if re.search(r"[。；;!?？]", find) or re.search(r"[。；;!?？]", rep):
+        return False
+    cf = re.sub(r"\s+", "", find)
+    cr = re.sub(r"\s+", "", rep)
+    if len(cf) > 16 or len(cr) > 16:
+        return False
+    return True
+
+
+def _promote_heading_only_rewrite(edit: dict) -> dict:
+    """领域不匹配却只改了标题：留在计划表，修改后预填原文，Gemini 栏给出原替换建议。"""
+    item = dict(edit)
+    find = str(item.get("find") or "")
+    orig_rep = str(item.get("replace") or "")
+    orig_gem = str(item.get("opinionGemini") or "").strip()
+    item["replace"] = find
+    item["manualFill"] = True
+    item["unknownReason"] = "领域/职责不匹配但模型只改了标题，请改写正文"
+    sug = re.sub(r"\s+", " ", orig_rep).strip()[:40]
+    src = re.sub(r"\s+", " ", find).strip()[:40]
+    note = "【领域不匹配·须改正文】模型只改了标题。建议将「%s」改为「%s」。" % (src, sug)
+    if orig_gem:
+        note = note + orig_gem[:120]
+    item["opinionGemini"] = note[:240]
+    if not item.get("locationHint"):
+        item["locationHint"] = "仅改标题，请在「修改后」改写该栏正文"
+    return item
+
+
+def filter_heading_only_edits(
+    edits: list,
+    clauses: list | None = None,
+    app_text: str = "",
+) -> tuple[list, list[str]]:
+    by_id = _clause_by_id(clauses or [])
     kept, issues = [], []
     for i, e in enumerate(edits or [], 1):
         if not isinstance(e, dict):
             continue
-        if is_heading_only_edit(e):
+        if e.get("manualFill") or e.get("conflict"):
+            kept.append(e)
+            continue
+        cid = _norm_sid(e.get("clauseId") or "")
+        clause = by_id.get(cid, {})
+        rewrite_q = bool(_REWRITE_QUESTION.search(_opinion_blob(e, clause)))
+        heading = is_heading_only_edit(e)
+        label_only = rewrite_q and _is_short_label_swap(e)
+        if not heading and not label_only:
+            kept.append(e)
+            continue
+        from .manual_fill import is_rewrite_from_book
+        book = is_rewrite_from_book(_opinion_blob(e, clause))
+        if rewrite_q or book:
+            kept.append(e)
+            continue
+        src = dict(clause or {})
+        if not src.get("opinion"):
+            src["opinion"] = e.get("opinion") or ""
+        if not src.get("clause"):
+            src["clause"] = e.get("clause") or ""
+        if not src.get("cid") and not src.get("sourceId"):
+            src["cid"] = e.get("clauseId") or ""
+        retarget = None
+        if app_text:
+            from .manual_fill import explicit_before_after_edit
+            retarget = explicit_before_after_edit(src, app_text)
+        if retarget:
+            retarget["clauseId"] = e.get("clauseId") or retarget.get("clauseId")
+            retarget["opName"] = e.get("opName") or retarget.get("opName")
+            retarget["appNo"] = e.get("appNo") or retarget.get("appNo")
+            kept.append(retarget)
             issues.append(
-                "【仅改小标题】第 %d 条只改了章节标题格式，未按意见改写正文，已剔除"
-                % i
+                "【仅改小标题·已按修改前/后重定位】%s第 %d 条已改为按意见「修改后」写入"
+                % ((cid + " " if cid else ""), i)
             )
             continue
-        kept.append(e)
+        issues.append(
+            "【仅改小标题】%s第 %d 条只改了章节标题格式，未按意见改写正文，已剔除"
+            % ((cid + " " if cid else ""), i)
+        )
     return kept, issues
 
 
@@ -654,14 +914,7 @@ def detect_support_conditions_gaps(clauses: list, edits: list, app_text: str, hj
 
 
 def _work_plan_span(app_text: str) -> str:
-    raw = str(app_text or "")
-    start = raw.find("申报人拟实现工作目标及可行性论证")
-    if start < 0:
-        start = raw.find("六、工作计划及个人承诺")
-    if start < 0:
-        return ""
-    end = raw.find("七、用人单位情况及承诺", start + 1)
-    return raw[start:end if end > start else len(raw)]
+    return qm_work_plan_span(app_text)
 
 
 def _edit_in_work_plan(edit: dict, wp_span: str) -> bool:
@@ -683,8 +936,9 @@ def detect_work_plan_gaps(clauses: list, edits: list, app_text: str, hj: bool = 
     meta = []
     for c in clauses or []:
         op = str(c.get("opinion") or "") + str(c.get("clause") or "")
-        sec = remap_qm_section(str(c.get("section") or ""), str(c.get("clause") or ""), op)
-        if sec == "工作计划" or re.search(r"1500\s*字|研发经验和工作基础|四是.*1500", op):
+        orig = str(c.get("section") or "").strip()
+        sec = remap_qm_section(orig, str(c.get("clause") or ""), op)
+        if orig == "工作计划" or sec == "工作计划" or re.search(r"1500\s*字|研发经验和工作基础|四是.*1500", op):
             meta.append(c)
     if not meta:
         return []
@@ -1065,10 +1319,13 @@ def is_identity_field_edit(edit: dict, app_text: str = "") -> bool:
 
 
 def retarget_pre_return_title_edits(edits: list, app_text: str = "") -> tuple[list, list[str]]:
-    """意见改回国前职务时，禁止锚到「相当于国内职务情况」。"""
+    """按【栏目】改锚：回国前职务* → 回国(来华)前职务栏；申报人基本情况 → 重要履历。禁止锚到「相当于国内职务情况」。"""
     from .manual_fill import (
-        _EQ_DOMESTIC, _PRE_RETURN_TITLE, _pre_return_title_kind, locate_pre_return_title,
+        _EQ_DOMESTIC, _PRE_RETURN_TITLE, _pre_return_title_kind, change_needle,
+        locate_pre_return_title, locate_resume_sentence, locate_profile_block,
+        pre_return_title_span, year_template_field, _swap_script_line,
     )
+    from .opinion_sanitize import extract_before_after, first_changed_span
 
     issues: list[str] = []
     out = []
@@ -1076,32 +1333,89 @@ def retarget_pre_return_title_edits(edits: list, app_text: str = "") -> tuple[li
         if not isinstance(e, dict):
             continue
         ne = dict(e)
-        blob = str(ne.get("opinion") or "") + str(ne.get("clause") or "")
+        opinion = str(ne.get("opinion") or "")
+        clause = str(ne.get("clause") or "")
+        blob = opinion + clause
         find = str(ne.get("find") or "")
         if not _PRE_RETURN_TITLE.search(blob) or _EQ_DOMESTIC.search(blob):
             out.append(ne)
             continue
-        if not _EQ_DOMESTIC.search(find) and "相当于国内" not in find:
+        src = opinion if extract_before_after(opinion)[0] else (clause or opinion)
+        before, after = extract_before_after(src)
+        needle = change_needle(src) or change_needle(blob)
+        if not needle and before:
+            needle = before.splitlines()[0].strip()
+        span_s, span_e = pre_return_title_span(app_text)
+        span = app_text[span_s:span_e] if span_s >= 0 else ""
+        wrong_eq = bool(_EQ_DOMESTIC.search(find) or "相当于国内" in find)
+        kind = _pre_return_title_kind(blob)
+        field = year_template_field(blob)
+        target = ""
+        note = ""
+        if field == "resume" and needle:
+            resume, _ = locate_profile_block(app_text, needle)
+            if not resume:
+                resume, _ = locate_resume_sentence(app_text, needle)
+            if resume:
+                target = resume
+                note = "申报人基本情况"
+        elif needle and needle in span:
+            hit, _ = locate_pre_return_title(app_text, kind)
+            target = hit if hit else span.strip()[:160]
+            note = "回国(来华)前职务"
+        elif field in ("pre_zh", "pre_en"):
+            hit, _ = locate_pre_return_title(app_text, kind)
+            if hit:
+                target = hit
+                note = "回国(来华)前职务"
+        elif needle:
+            resume, _ = locate_resume_sentence(app_text, needle)
+            if resume:
+                target = resume
+                note = "重要履历"
+        if not target and wrong_eq:
+            hit, _ = locate_pre_return_title(app_text, kind)
+            if not hit:
+                issues.append("【回国前职务定位】第 %d 条已剔除：锚到了「相当于国内职务」，无法改写回国前职务栏" % i)
+                continue
+            target = hit
+            note = "回国(来华)前职务"
+        if not target:
             out.append(ne)
             continue
-        kind = _pre_return_title_kind(blob)
-        hit, _ = locate_pre_return_title(app_text, kind)
-        if not hit:
-            issues.append("【回国前职务定位】第 %d 条已剔除：锚到了「相当于国内职务」，无法改写回国前职务栏" % i)
+        if (not wrong_eq) and needle and needle in find and _norm_find(find) == _norm_find(target):
+            out.append(ne)
             continue
-        old_part = find.split("相当于国内")[0].strip()
-        old_lines = [ln.strip() for ln in old_part.splitlines() if ln.strip()]
-        old = old_lines[-1] if old_lines else ""
-        new_part = str(ne.get("replace") or "").split("相当于国内")[0].strip()
-        new_lines = [ln.strip() for ln in new_part.splitlines() if ln.strip()]
-        new = new_lines[-1] if new_lines else str(ne.get("replace") or "")
-        if old and old in hit and new:
-            ne["find"] = hit
-            ne["replace"] = hit.replace(old, new, 1)
+        new = ""
+        if before and after:
+            _b, a = first_changed_span(before, after)
+            new = (a or after).splitlines()[0].strip()
+        if not new:
+            new_part = str(ne.get("replace") or "").split("相当于国内")[0].strip()
+            new_lines = [ln.strip() for ln in new_part.splitlines() if ln.strip()]
+            new = new_lines[-1] if new_lines else str(ne.get("replace") or "")
+        if needle and needle in target and new and len(new) <= 80:
+            ne["find"] = target
+            ne["replace"] = target.replace(needle, new, 1)
+        elif wrong_eq:
+            old_part = find.split("相当于国内")[0].strip()
+            old_lines = [ln.strip() for ln in old_part.splitlines() if ln.strip()]
+            old = old_lines[-1] if old_lines else ""
+            if old and old in target and new:
+                ne["find"] = target
+                ne["replace"] = target.replace(old, new, 1)
+            else:
+                ne["find"] = target
+                ne["replace"] = target if not new else (target.rsplit("\n", 1)[0] + "\n" + new if "\n" in target else new)
         else:
-            ne["find"] = hit
-            ne["replace"] = hit if not new else (hit.rsplit("\n", 1)[0] + "\n" + new if "\n" in hit else new)
-        issues.append("【回国前职务定位】第 %d 条已改锚到「回国(来华)前职务」，不再改相当于国内职务" % i)
+            ne["find"] = target
+            if needle and needle in target and new:
+                ne["replace"] = target.replace(needle, new, 1)
+            elif field in ("pre_zh", "pre_en") and new:
+                ne["replace"] = _swap_script_line(target, new, "en" if field == "pre_en" else "zh")
+            else:
+                ne["replace"] = str(ne.get("replace") or target)
+        issues.append("【回国前职务定位】第 %d 条已改锚到「%s」，不再改相当于国内职务" % (i, note or "回国(来华)前职务"))
         out.append(ne)
     return out, issues
 
@@ -1234,7 +1548,90 @@ def _strip_journal_gloss(find: str, replace: str) -> str:
     return out
 
 
-def sanitize_grounded_edits(edits: list, app_text: str, pool_text: str = "") -> tuple[list, list[str]]:
+_BACHELOR_DEG = re.compile(r"学士|Bachelor", re.I)
+
+
+_MISSING_MASTER_OP = re.compile(r"(缺少|缺失|没有|无).{0,12}硕士")
+
+
+def is_missing_master_opinion(text: str) -> bool:
+    """意见写「缺少/缺失硕士」：库无硕士行时不得自动改正文，须进未知数据源。"""
+    return bool(_MISSING_MASTER_OP.search(str(text or "")))
+
+
+def has_master_record(text: str) -> bool:
+    """库或学历表是否已有硕士行。表头「本科、硕士、博士」、意见里的「缺少硕士」、直博说明不算。"""
+    t = str(text or "")
+    t = re.sub(r"(缺少|缺失|无|没有|非).{0,8}硕士", "", t)
+    t = t.replace("直博", "")
+    t = re.sub(r"本科[、,，/\s]*硕士[、,，/\s]*博士", "", t)
+    t = re.sub(r"培养硕士", "", t)
+    if re.search(r"(?:学位|Degree)\s*[:：]?\s*硕士", t):
+        return True
+    if re.search(r"(?m)^\s*硕士(?:\s|/|（|\(|$)", t):
+        return True
+    return bool(re.search(r"\bMaster(?:'?s)?(?:\s+Degree|\s+of\b)", t, re.I))
+
+
+def has_bachelor_record(text: str) -> bool:
+    """库或申报书学历字段里是否已有学士/Bachelor。表头「从本科填起」、本硕连读不算。"""
+    t = str(text or "")
+    if _BACHELOR_DEG.search(t):
+        return True
+    if re.search(r"(?:学位|Degree)\s*[:：]?\s*本科", t):
+        return True
+    return False
+
+
+def sanitize_invented_edu_edits(
+    edits: list, app_text: str, pool_text: str = "", clauses: list | None = None,
+) -> tuple[list, list[str]]:
+    """缺少本科/硕士且库中无对应学位时，不自动改正文。"""
+    allowed = str(app_text or "") + "\n" + str(pool_text or "")
+    has_ba = has_bachelor_record(allowed)
+    has_ms = has_master_record(allowed)
+    issues: list[str] = []
+    out = []
+    by_id = _clause_by_id(clauses or [])
+    for i, e in enumerate(edits or [], 1):
+        if not isinstance(e, dict):
+            continue
+        ne = dict(e)
+        find = str(ne.get("find") or "")
+        rep = str(ne.get("replace") or "")
+        blob = _opinion_blob(ne, by_id.get(_norm_sid(ne.get("clauseId") or ""), {}))
+        if is_missing_master_opinion(blob) and not has_ms and not ne.get("manualFill"):
+            cid = str(ne.get("clauseId") or "")
+            issues.append(
+                "【无依据学历】"
+                + (cid or ("第 %d 条" % i))
+                + "：人才库与申报书均无硕士记录，时间空档不自动改正文，转人工复核"
+            )
+            continue
+        if has_ba:
+            out.append(ne)
+            continue
+        if not _BACHELOR_DEG.search(rep):
+            out.append(ne)
+            continue
+        if _BACHELOR_DEG.search(find):
+            out.append(ne)
+            continue
+        if not re.search(r"本科|学士|教育经历|学历", blob + find + str(ne.get("section") or "")):
+            out.append(ne)
+            continue
+        cid = str(ne.get("clauseId") or "")
+        issues.append(
+            "【无依据学历】"
+            + (cid or ("第 %d 条" % i))
+            + "：人才库与申报书均无学士/本科记录，已剔除生造本科行，禁止把硕士或本硕连读拆成学士"
+        )
+    return out, issues
+
+
+def sanitize_grounded_edits(
+    edits: list, app_text: str, pool_text: str = "", clauses: list | None = None,
+) -> tuple[list, list[str]]:
     """去掉原文/人才库没有的公司名、新量化数字、期刊中文译名和「显著」。"""
     allowed_blob = str(app_text or "") + "\n" + str(pool_text or "")
     issues: list[str] = []
@@ -1242,9 +1639,13 @@ def sanitize_grounded_edits(edits: list, app_text: str, pool_text: str = "") -> 
     for i, e in enumerate(edits or [], 1):
         if not isinstance(e, dict):
             continue
+        if e.get("manualFill") or e.get("conflict"):
+            out.append(dict(e))
+            continue
         ne = dict(e)
         find = str(ne.get("find") or "")
-        rep = str(ne.get("replace") or "")
+        orig_rep = str(ne.get("replace") or "")
+        rep = orig_rep
         if not rep.strip():
             out.append(ne)
             continue
@@ -1267,6 +1668,10 @@ def sanitize_grounded_edits(edits: list, app_text: str, pool_text: str = "") -> 
             rep = new
         rep = _tidy_grounded(rep)
         if not rep or _norm_find(rep) == _norm_find(find):
+            if _protect_rewrite_question(ne, clauses):
+                ne["replace"] = orig_rep
+                out.append(ne)
+                continue
             issues.append("【无依据改写】第 %d 条清洗后与原文无实质差异，已跳过" % i)
             continue
         ne["replace"] = rep
@@ -1418,11 +1823,17 @@ def validate_structured_edits(
     issues: list[str] = []
     hj = hj or is_hj_app(app_text=app_text)
 
-    edits, dup_issues = collapse_duplicate_find_edits(list(edits or []))
+    edits, merge_issues = enforce_no_merge(list(edits or []), app_text)
+    issues.extend(merge_issues)
+
+    edits, dup_issues = collapse_duplicate_find_edits(edits)
     issues.extend(dup_issues)
 
-    edits, merge_issues = enforce_no_merge(edits, app_text)
-    issues.extend(merge_issues)
+    edits, cf_issues = flag_title_conflicts(edits)
+    issues.extend(cf_issues)
+
+    edits, noop_issues = drop_noop_edits(edits, clauses)
+    issues.extend(noop_issues)
 
     edits, contrib_issues = filter_contribution_edits(edits, clauses)
     issues.extend(contrib_issues)
@@ -1430,8 +1841,14 @@ def validate_structured_edits(
     edits, q_issues = filter_question_only_edits(edits, clauses)
     issues.extend(q_issues)
 
-    edits, head_issues = filter_heading_only_edits(edits)
+    edits, head_issues = filter_heading_only_edits(edits, clauses, app_text)
     issues.extend(head_issues)
+
+    from .manual_fill import realize_product_promo_edits, realize_rewrite_question_edits
+    edits, prod_issues = realize_product_promo_edits(edits, clauses, app_text)
+    issues.extend(prod_issues)
+    edits, rw_issues = realize_rewrite_question_edits(edits, clauses, app_text)
+    issues.extend(rw_issues)
 
     if not hj:
         edits, feas_drop = remediate_feasibility_edits(edits, clauses, app_text, hj=hj)

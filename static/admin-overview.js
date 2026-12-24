@@ -71,31 +71,71 @@
   var TASK_PAGE_SIZE = 20;
   var taskPage = 1;
   var taskCache = [];
+  var taskQuery = '';
+  var taskStatus = '';
+  function taskBlob(t) {
+    var app = (t && t.app) || {};
+    return [
+      t && t.id, t && t.attachId, t && t.personName, t && t.owner, t && t.ownerName,
+      t && t.wecomSession, t && t.source, t && t.apiKeyName,
+      app.no, app.attachId, app.name, app.inputName, app.personName
+    ].map(function (x) { return String(x || ''); }).join('\n').toLowerCase();
+  }
+  function taskMatches(t, q, st) {
+    if (st && String((t && t.status) || '') !== st) return false;
+    q = String(q || '').trim().toLowerCase();
+    if (!q) return true;
+    var app = (t && t.app) || {};
+    var nos = [app.no, app.attachId, t && t.attachId].map(function (x) { return String(x || '').trim(); });
+    if (nos.indexOf(String(q).trim()) >= 0 || nos.indexOf(q) >= 0) return true;
+    return taskBlob(t).indexOf(q) >= 0;
+  }
+  function filteredTasks() {
+    var q = String(taskQuery || '').trim();
+    var st = String(taskStatus || '').trim();
+    if (!q && !st) return taskCache;
+    return taskCache.filter(function (t) { return taskMatches(t, q, st); });
+  }
+  function applyTaskFilter(opts) {
+    opts = opts || {};
+    var qEl = document.getElementById('taskQ');
+    var stEl = document.getElementById('taskSt');
+    taskQuery = ((qEl && qEl.value) || '').trim();
+    taskStatus = ((stEl && stEl.value) || '').trim();
+    if (!opts.keepPage) taskPage = 1;
+    var tb = document.getElementById('taskBody');
+    if (tb && !opts.keepOpen) tb.setAttribute('data-open', '');
+    renderTaskTable();
+  }
   function renderTaskTable() {
     var tb = document.getElementById('taskBody');
     var pager = document.getElementById('taskPager');
     var info = document.getElementById('taskPageInfo');
     var prev = document.getElementById('taskPagePrev');
     var next = document.getElementById('taskPageNext');
-    var total = taskCache.length;
+    var rows = filteredTasks();
+    var total = rows.length;
     var pages = Math.max(1, Math.ceil(total / TASK_PAGE_SIZE));
     if (taskPage > pages) taskPage = pages;
     if (taskPage < 1) taskPage = 1;
     var start = (taskPage - 1) * TASK_PAGE_SIZE;
-    var slice = taskCache.slice(start, start + TASK_PAGE_SIZE);
+    var slice = rows.slice(start, start + TASK_PAGE_SIZE);
     tb.innerHTML = '';
     var openId = tb.getAttribute('data-open') || '';
     if (openId) {
       var openIdx = -1;
-      for (var i = 0; i < taskCache.length; i++) {
-        if (taskCache[i].id === openId) { openIdx = i; break; }
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].id === openId) { openIdx = i; break; }
       }
-      if (openIdx >= 0) {
+      if (openIdx < 0) {
+        openId = '';
+        tb.setAttribute('data-open', '');
+      } else {
         var openPage = Math.floor(openIdx / TASK_PAGE_SIZE) + 1;
         if (openPage !== taskPage) {
           taskPage = openPage;
           start = (taskPage - 1) * TASK_PAGE_SIZE;
-          slice = taskCache.slice(start, start + TASK_PAGE_SIZE);
+          slice = rows.slice(start, start + TASK_PAGE_SIZE);
         }
       }
     }
@@ -128,10 +168,16 @@
         fillTaskFiles(fr, t.id);
       }
     });
-    if (!slice.length) tb.innerHTML = '<tr><td colspan="8" style="color:#98a2b6">暂无任务</td></tr>';
+    if (!slice.length) {
+      var empty = (taskQuery || taskStatus) ? '没有匹配的任务，请换编号、文件名或姓名再查' : '暂无任务';
+      tb.innerHTML = '<tr><td colspan="8" style="color:#98a2b6">' + empty + '</td></tr>';
+    }
     if (pager) {
       pager.hidden = total <= TASK_PAGE_SIZE;
-      if (info) info.textContent = '第 ' + taskPage + ' / ' + pages + ' 页 · 共 ' + total + ' 条';
+      if (info) {
+        var extra = (taskQuery || taskStatus) ? '（筛选 ' + total + ' / ' + taskCache.length + '）' : '';
+        info.textContent = '第 ' + taskPage + ' / ' + pages + ' 页 · 共 ' + total + ' 条' + extra;
+      }
       if (prev) prev.disabled = taskPage <= 1;
       if (next) next.disabled = taskPage >= pages;
     }
@@ -213,13 +259,34 @@
     renderTaskTable();
   });
   document.getElementById('taskPageNext').addEventListener('click', function () {
-    var pages = Math.max(1, Math.ceil(taskCache.length / TASK_PAGE_SIZE));
+    var pages = Math.max(1, Math.ceil(filteredTasks().length / TASK_PAGE_SIZE));
     if (taskPage >= pages) return;
     taskPage++;
     var tb = document.getElementById('taskBody');
     if (tb) tb.setAttribute('data-open', '');
     renderTaskTable();
   });
+  var taskQ = document.getElementById('taskQ');
+  var taskGo = document.getElementById('taskSearch');
+  var taskClear = document.getElementById('taskSearchClear');
+  var taskSt = document.getElementById('taskSt');
+  if (taskGo) taskGo.addEventListener('click', function () { applyTaskFilter(); });
+  if (taskClear) {
+    taskClear.addEventListener('click', function () {
+      if (taskQ) taskQ.value = '';
+      if (taskSt) taskSt.value = '';
+      applyTaskFilter();
+    });
+  }
+  if (taskQ) {
+    taskQ.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        applyTaskFilter();
+      }
+    });
+  }
+  if (taskSt) taskSt.addEventListener('change', function () { applyTaskFilter(); });
   document.getElementById('taskBody').addEventListener('click', function (e) {
     if (e.target.closest && (e.target.closest('a.dl') || e.target.closest('a.task-name-link'))) return;
     var btn = e.target.closest ? e.target.closest('button[data-open]') : null;

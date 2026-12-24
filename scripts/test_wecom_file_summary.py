@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app import auth
-from app.wecom_client import media_url_allowed
+from app.wecom_client import cache_miss_detail, is_local_copy, media_url_allowed
 from app.routes.wecom_board import _file_upload_public
 
 
@@ -58,6 +58,8 @@ def test_auth_and_path_gates():
         assert r.status_code == 401, r.status_code
         r = c.get("/api/wecom/local-image", params={"name": "企业微信截图_1.png"})
         assert r.status_code == 401, r.status_code
+        r = c.post("/api/wecom/preview-image", json={"name": "企业微信截图_1.png"})
+        assert r.status_code == 401, r.status_code
         r = c.get("/api/wecom/media", params={"url": "https://wework.qpic.cn/x"})
         assert r.status_code == 401, r.status_code
 
@@ -88,6 +90,13 @@ def test_auth_and_path_gates():
             headers=headers,
         )
         assert r.status_code == 404, r.status_code
+
+        r = c.post(
+            "/api/wecom/preview-image",
+            json={"name": "申报书.docx", "copies": []},
+            headers=headers,
+        )
+        assert r.status_code == 400, r.text
     print("auth/path gates ok")
 
 
@@ -108,9 +117,27 @@ def test_progress_ui_wired():
     assert "function wecomProgressHtml" in js
     assert "function wecomPostProgress" in js
     assert "body.stream = true" in js
-    assert "wecom-board.js?v=py95" in index
+    assert "wecom-board.js?v=py99" in index
     assert ".wecom-progress" in css
+    assert "/api/wecom/preview-image" in js
+    assert "function wecomThumbPeerFetch" in js
+    assert "wait_s: waitS" in js
+    assert "有该会话记录，但没有该文件的缓存" in js
+    assert "文件要在对应电脑的企业微信里打开过" in js
+    assert 'data-thumb-state="miss"' in css or '[data-thumb-state="miss"]' in css
     print("progress ui wired")
+
+
+def test_cache_copy_helpers():
+    assert is_local_copy({"source_id": "local"})
+    assert is_local_copy({"kind": "local", "source_id": "abc"})
+    assert is_local_copy({"source_label": "本机", "source_id": "pc-1"})
+    assert not is_local_copy({"source_id": "pc-2", "kind": "remote", "source_label": "办公室"})
+    d = cache_miss_detail(["本机", "办公室"])
+    assert "本机、办公室" in d
+    assert "有该会话记录" in d
+    assert "没有该文件的缓存" in d
+    print("cache copy helpers ok")
 
 
 def test_file_summary_and_ai_read_stream():
@@ -175,5 +202,6 @@ if __name__ == "__main__":
     test_upload_public_hides_endpoint()
     test_auth_and_path_gates()
     test_progress_ui_wired()
+    test_cache_copy_helpers()
     test_file_summary_and_ai_read_stream()
     print("ALL OK")

@@ -409,6 +409,7 @@ function opExtKind(name) {
   if (/\.(docx|docm|wps)$/i.test(n)) return 'word';
   if (/\.(txt|md)$/i.test(n)) return 'text';
   if (/\.(m4a|mp3|wav|aac|ogg|flac|amr|wma|webm)$/i.test(n)) return 'audio';
+  if (/\.pdf$/i.test(n)) return 'pdf';
   return '';
 }
 function isOpFile(name) { return !!opExtKind(name); }
@@ -417,7 +418,6 @@ function auditAppFiles(fileList) {
   fileList.forEach(function (f) {
     if (isAppFile(f.name)) {
       good.push(f);
-      if (/意见/.test(f.name)) badNames.push(f.name + '（名称含“意见”，疑似选到了修改意见文档）');
     } else {
       badNames.push(f.name + '（非 Word / Excel / PDF）');
     }
@@ -444,9 +444,8 @@ function renderAppChips() {
   if (!el) return;
   el.innerHTML = pickedApps.map(function (f, i) {
     var bad = !isAppFile(f.name);
-    var warnOp = /意见/.test(f.name);
-    var hint = bad ? '非 Word/Excel/PDF' : (isPdf(f.name) ? 'PDF·扫描件OCR后套模板' : (warnOp ? '名称含“意见”' : ''));
-    return chip(f.name, bad || warnOp, hint, 'app', i);
+    var hint = bad ? '非 Word/Excel/PDF' : (isPdf(f.name) ? 'PDF·扫描件OCR后套模板' : '');
+    return chip(f.name, bad, hint, 'app', i);
   }).join('');
 }
 function renderOpChips() {
@@ -454,7 +453,7 @@ function renderOpChips() {
   if (!el) return;
   el.innerHTML = pickedOps.map(function (f, i) {
     var k = opExtKind(f.name);
-    var hint = !k ? '不支持' : (k === 'image' ? '图片·Gemini识字' : (k === 'audio' ? '录音·Gemini转写' : (k === 'excel' ? 'Excel' : '')));
+    var hint = !k ? '不支持' : (k === 'image' ? '图片·Gemini识字' : (k === 'audio' ? '录音·Gemini转写' : (k === 'excel' ? 'Excel' : (k === 'pdf' ? 'PDF·有文字层抽文本/扫描件OCR' : ''))));
     return chip(f.name, !k, hint, 'op', i);
   }).join('');
 }
@@ -1214,9 +1213,12 @@ function hideDetail(fromUrl) {
 var failStreak = 0;
 function pollDetail() {
   if (!currentDetail) return;
-  fetch('/api/tasks/' + currentDetail).then(readJson).then(function (t) { failStreak = 0; renderDetail(t); }).catch(function () {
+  fetch('/api/tasks/' + currentDetail).then(readJson).then(function (t) {
+    failStreak = 0;
+    try { renderDetail(t); } catch (err) { console.error(err); }
+  }).catch(function () {
     failStreak++;
-    if (failStreak === 2) {
+    if (failStreak === 6) {
       var m = document.getElementById('detailMeta');
       if (m) m.innerHTML = '<span style="color:#c5221f;font-weight:700">服务无响应</span> —— 请确认 start.cmd 窗口是否还开着（关闭窗口＝停止服务）；恢复后本页会自动继续。';
     }
@@ -2377,6 +2379,8 @@ function buildPlanEditor(el, t, plan) {
       section: e._sec || e.section || '其他', appNo: e.appNo || appNo,
       findOk: e.findOk !== false,
       manualFill: !!e.manualFill,
+      conflict: !!e.conflict,
+      conflictWith: e.conflictWith || '',
       locationHint: e.locationHint || '',
       unknownReason: e.unknownReason || ''
     });
@@ -2388,7 +2392,8 @@ function buildPlanEditor(el, t, plan) {
   var poolSum = (plan && plan.pool && plan.pool.summary) || (t.poolHit && (t.poolHit.talent || t.poolHit.enterprise) && ('人才 ' + (t.poolHit.talent || '无') + '；企业 ' + (t.poolHit.enterprise || '无'))) || '';
   var att = (plan && plan.attachments) || t.attachHit || {};
   var attSum = att.summary || (t.attachHit && t.attachHit.summary) || '';
-  var pnoteCls = (preMiss || manualN) ? 'pnote warn' : 'pnote';
+  var conflictN = curPlanData.filter(function (e) { return e && e.conflict; }).length;
+  var pnoteCls = (preMiss || manualN || conflictN) ? 'pnote warn' : 'pnote';
   var h = '<div class="' + pnoteCls + '">源文件申报书编号 <b class="pno">' + esc(appNo || '未识别') + '</b>　' + modeBadge(formModeOf(t)) + esc(t.app && t.app.name || '') +
     '<br>来源：' + esc(taskOriginDetail(t)) +
     (poolSum ? '<br>库内检索：' + esc(poolSum) : '') +
@@ -2396,6 +2401,7 @@ function buildPlanEditor(el, t, plan) {
     '<br>Gemini 已生成修改意见，共 <b>' + curPlanData.length + '</b> 条。请逐条核对：<b>意见条款</b>对应原修改意见序号与原文；<b>修改前</b>为定位锚点（只读），<b>修改后</b>为实际写入内容（可点「采用」或直接改写）。取消勾选＝放弃该条。全部确认后才会写入文件。' +
     (manualN ? '<br><b>人工补充：</b>有 <b>' + manualN + '</b> 条因库内无对应数据已定位原文（黄底行），「修改后」已预填原文，请直接改写。' : '') +
     (preMiss ? '<br><b>预检拦截：</b>有 <b>' + preMiss + '</b> 条改前摘录在申报书中未找到（橙底行），须修正锚点或取消勾选后才能写入。' : '') +
+    (conflictN ? '<br><b>职务冲突：</b>有 <b>' + conflictN + '</b> 条指向同一原文但职务不同（红底行，默认不勾选），请人工勾选要保留的一条。' : '') +
     (loLines && /须人工精简|须压缩/.test(loLines) ? '<br><b>限字拦截：</b>有条目超过印刷上限且未能压下，须精简「修改后」后再确认。' : '') +
     '</div>';
   h += '<div class="ptable-wrap"><table class="ptable"><thead><tr><th style="width:34px">用</th><th style="width:88px">编号</th><th style="width:70px">章节</th><th>意见条款</th><th style="width:18%">修改前（定位用，勿改）</th><th style="width:22%">Gemini修改意见</th><th style="width:22%">修改后（可编辑）</th><th style="width:36px"></th></tr></thead><tbody id="planRows"></tbody></table></div>';
@@ -2504,7 +2510,8 @@ function realOp(ta) {
 function buildRow(e, oi, opts) {
   var tr = document.createElement('tr');
   tr.setAttribute('data-oi', oi);
-  if (e.manualFill) tr.className = 'manual-fill';
+  if (e.conflict) tr.className = 'conflict';
+  else if (e.manualFill) tr.className = 'manual-fill';
   else if (e.findOk === false) tr.className = 'find-miss';
   var geminiOp = e.opinionGemini || '';
   var emptyHint = (e.hasCompare === false) ? OP_LEGACY : OP_EMPTY;
@@ -2514,9 +2521,9 @@ function buildRow(e, oi, opts) {
   var locHint = (e.manualFill && e.locationHint)
     ? '<div class="loc-hint" title="' + escAttr(e.unknownReason || '') + '">📍 ' + esc(e.locationHint) + '</div>'
     : '';
-  var secTag = esc(e.section) + (e.manualFill ? ' <em class="mf-tag">人工</em>' : '');
+  var secTag = esc(e.section) + (e.manualFill ? ' <em class="mf-tag">人工</em>' : '') + (e.conflict ? ' <em class="cf-tag">冲突</em>' : '');
   tr.innerHTML =
-    '<td><input type="checkbox" checked></td>' +
+    '<td><input type="checkbox"' + (e.conflict ? '' : ' checked') + '></td>' +
     '<td><span class="pno">' + esc(e.appNo || '—') + '</span></td>' +
     '<td><span class="tag">' + secTag + '</span></td>' +
     '<td><textarea class="ta-clause" rows="1"' + clauseTip + '>' + escHtml(e.clause) + '</textarea></td>' +

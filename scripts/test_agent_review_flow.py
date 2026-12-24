@@ -243,8 +243,8 @@ def check_static():
         issue("agent-review.js 缺少补充意图")
     if "选择其他意图" in js:
         issue("审核弹窗不应再摊整份写死词表")
-    if "style.css?v=py135" not in index:
-        issue("index.html 未引用 style.css?v=py135")
+    if "style.css?v=py137" not in index:
+        issue("index.html 未引用 style.css?v=py137")
     for needle in ("ar-hit-reviewed", "已审核 · 改", "hit.reviewed", "run.reviewed"):
         if needle not in js:
             issue("agent-review.js 缺少 " + needle)

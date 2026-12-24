@@ -69,7 +69,9 @@ def test_ui_origin():
     assert "apiKeyName" in js
     assert "openapi" in js
     assert "apiKeyName" in admin
-    assert "app.js?v=py85" in index
+    assert "app.js?v=py88" in index
+    assert "/意见/.test(f.name)" not in js
+    assert "名称含“意见”" not in js
     print("ui ok")
 
 

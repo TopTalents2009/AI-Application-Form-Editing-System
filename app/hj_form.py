@@ -74,9 +74,9 @@ _QM_FORCE = (
         "角色和任务", "量化技术指标", "成果转化", "转化情况", "依托哪些公司转化",
         "产品名称", "应用推广", "产品信息",
     )),
-    ("教育", ("教育经历", "全日制学历", "实践情况", "导师")),
-    ("工作", ("工作经历", "博士后", "职务职责", "终身副教授")),
-    ("基本信息", ("申报人基本情况", "引进企业基本情况", "重要履历", "技术能力", "标志性成果", "回国前职务")),
+    ("教育", ("教育经历", "全日制学历", "实践情况", "导师", "博士及博士后", "博士后毕业")),
+    ("基本信息", ("申报人基本情况", "引进企业基本情况", "重要履历", "主要技术能力", "技术能力", "标志性成果", "回国前职务")),
+    ("工作", ("工作经历", "博士后工作", "博士后经历", "职务职责", "终身副教授")),
     ("其他", (
         "拟提供申报人支持条件", "支持条件（包括工作和生活", "科研启动经费",
         "500平米", "500 平米", "工作环境", "设备保障", "团队保障", "生活配套",
@@ -162,24 +162,47 @@ def remap_qm_section(section: str, clause: str = "", opinion: str = "") -> str:
     return sec if sec in QM_SECTION_ORDER else "其他"
 
 
+_QM_WP_STARTS = (
+    "六、工作计划及个人承诺",
+    "申报人拟实现工作目标及可行性论证",
+    "工作计划（1500字以内）",
+    "（一）未来三年工作目标",
+    "未来三年工作目标",
+    "制定目标依据",
+    "（五）可行性论证",
+    "可行性论证分析",
+)
+_QM_WP_ENDS = (
+    "申报情况",
+    "本人郑重承诺",
+    "用人单位情况",
+    "七、用人单位情况及承诺",
+    "拟提供申报人支持条件",
+    "用人单位情况及承诺",
+    "②设备保障",
+)
+
+
+def qm_work_plan_span(app_text: str) -> str:
+    """工作计划栏正文。章标题缺失时用制定目标依据/可行性等小节兜底，避免退回全文。"""
+    raw = str(app_text or "")
+    start = _find_marker(raw, _QM_WP_STARTS)
+    if start < 0:
+        return ""
+    rel = _find_marker(raw[start + 1 :], _QM_WP_ENDS)
+    end = start + 1 + rel if rel >= 0 else len(raw)
+    return raw[start:end]
+
+
 def split_qm_sections(app_text: str) -> dict[str, str]:
     raw = str(app_text or "")
-    markers = (
-        ("工作计划", ("六、工作计划及个人承诺", "申报人拟实现工作目标及可行性论证")),
-        ("用人单位", ("七、用人单位情况及承诺",)),
-    )
-    hits = []
-    for sec, keys in markers:
-        i = _find_marker(raw, keys)
-        if i >= 0:
-            hits.append((i, sec))
-    hits.sort()
+    wp = qm_work_plan_span(raw)
+    emp_i = _find_marker(raw, ("七、用人单位情况及承诺", "拟提供申报人支持条件", "用人单位情况及承诺"))
     out: dict[str, str] = {}
-    for n, (i, sec) in enumerate(hits):
-        end = hits[n + 1][0] if n + 1 < len(hits) else len(raw)
-        chunk = raw[i:end].strip()
-        if chunk:
-            out[sec] = chunk
+    if wp:
+        out["工作计划"] = wp.strip()
+    if emp_i >= 0:
+        out["用人单位"] = raw[emp_i:].strip()
     return out
 
 

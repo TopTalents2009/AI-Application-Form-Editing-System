@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sys
+from difflib import SequenceMatcher
 
 MAX_SPAN = 8
 SEP_ROW = "\t"
@@ -54,28 +55,263 @@ _EN_SUBTITLE = re.compile(r"key\s*words|no more than", re.I)
 
 def apply_edits_to_sheets(sheets, edits):
     """sheets: [{name, rows:[{r, cells:[{c,text,dirty,orig}]}]}]. 行列均为 1-based。"""
-    results = []
-    for e in edits or []:
+    edits = list(edits or [])
+    n = len(edits)
+    results = [None] * n
+    locs = []
+    finds = []
+    reps = []
+    for i, e in enumerate(edits):
         find = str(e.get("find", "")).replace("\r\n", "\n").replace("\r", "\n").strip()
         rep = str(e.get("replace", "")).replace("\r\n", "\n").replace("\r", "\n")
+        finds.append(find)
+        reps.append(rep)
         if not find:
-            results.append({"find": "", "status": "skip"})
+            results[i] = {"find": "", "status": "skip"}
+            locs.append(None)
             continue
-        status = "miss"
-        if _hit_cells(sheets, find, rep, loose=False):
-            status = "hit"
-        elif _hit_cells(sheets, find, rep, loose=True):
-            status = "hit-loose"
-        elif _hit_rows(sheets, find, rep, loose=False):
-            status = "hit-span"
-        elif _hit_rows(sheets, find, rep, loose=True):
-            status = "hit-span-loose"
-        elif _hit_nearby(sheets, find, rep, loose=False):
-            status = "hit-span"
-        elif _hit_nearby(sheets, find, rep, loose=True):
-            status = "hit-span-loose"
-        results.append({"find": find[:100], "status": status})
-    return results
+        loc = locate_excel_find(sheets, find, rep)
+        locs.append(loc)
+        if not loc:
+            results[i] = {"find": find[:100], "status": "miss"}
+    for members in _cluster_overlap(edits, locs):
+        pending = [m for m in members if results[m] is None]
+        if not pending:
+            continue
+        use_overlay = (
+            len(pending) > 1
+            and all(locs[m] and not locs[m].get("label_fill") for m in pending)
+        )
+        if use_overlay and _apply_excel_overlay(edits, pending, locs):
+            for m in pending:
+                results[m] = {"find": finds[m][:100], "status": locs[m]["kind"]}
+            continue
+        for m in pending:
+            status = _apply_one_excel(sheets, finds[m], reps[m])
+            results[m] = {"find": finds[m][:100], "status": status}
+    return [r or {"find": "", "status": "miss"} for r in results]
+
+
+def _apply_one_excel(sheets, find, rep):
+    if _hit_cells(sheets, find, rep, loose=False):
+        return "hit"
+    if _hit_cells(sheets, find, rep, loose=True):
+        return "hit-loose"
+    if _hit_rows(sheets, find, rep, loose=False):
+        return "hit-span"
+    if _hit_rows(sheets, find, rep, loose=True):
+        return "hit-span-loose"
+    if _hit_nearby(sheets, find, rep, loose=False):
+        return "hit-span"
+    if _hit_nearby(sheets, find, rep, loose=True):
+        return "hit-span-loose"
+    return "miss"
+
+
+def _ws_key(s):
+    return re.sub(r"\s+", "", str(s or ""))
+
+
+def _excel_tokens(s):
+    raw = str(s or "").replace("\r\n", "\n").replace("\r", "\n").replace(SEP_ROW, "\n")
+    return [ln.strip() for ln in raw.split("\n") if ln.strip()]
+
+
+def _map_find_replace_lines(find, replace):
+    fl, rl = _excel_tokens(find), _excel_tokens(replace)
+    mapping = {}
+    if fl and len(fl) == len(rl):
+        for a, b in zip(fl, rl):
+            mapping[a] = b
+        return mapping
+    sm = SequenceMatcher(a=fl, b=rl, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag in ("equal", "replace") and (i2 - i1) == (j2 - j1) and (i2 - i1) > 0:
+            for k in range(i2 - i1):
+                mapping[fl[i1 + k]] = rl[j1 + k]
+    return mapping
+
+
+def _cell_ids(loc):
+    return {id(c) for c in (loc or {}).get("cells") or []}
+
+
+def _related_overlap(e1, loc1, e2, loc2):
+    if not loc1 or not loc2:
+        return False
+    if loc1.get("label_fill") or loc2.get("label_fill"):
+        return False
+    if not (_cell_ids(loc1) & _cell_ids(loc2)):
+        return False
+    f1, f2 = _ws_key(e1.get("find")), _ws_key(e2.get("find"))
+    if not f1 or not f2:
+        return False
+    if f1 in f2 or f2 in f1:
+        return True
+    l1 = (_excel_tokens(e1.get("find")) or [""])[0]
+    l2 = (_excel_tokens(e2.get("find")) or [""])[0]
+    k = _ws_key(l1)
+    return bool(k and k == _ws_key(l2) and len(k) >= 6)
+
+
+def _cluster_overlap(edits, locs):
+    n = len(edits)
+    parent = list(range(n))
+
+    def findp(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        pa, pb = findp(a), findp(b)
+        if pa != pb:
+            parent[pb] = pa
+
+    for i in range(n):
+        if not locs[i]:
+            continue
+        for j in range(i + 1, n):
+            if not locs[j]:
+                continue
+            if _related_overlap(edits[i], locs[i], edits[j], locs[j]):
+                union(i, j)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(findp(i), []).append(i)
+    return list(groups.values())
+
+
+def _line_script(s):
+    if re.search(r"[\u4e00-\u9fff]", str(s or "")):
+        return "zh"
+    if re.search(r"[A-Za-z]{3,}", str(s or "")):
+        return "en"
+    return ""
+
+
+def _apply_excel_overlay(edits, members, locs):
+    changes = {}
+    for m in members:
+        mp = _map_find_replace_lines(edits[m].get("find"), edits[m].get("replace"))
+        for a, b in mp.items():
+            if _ws_key(a) == _ws_key(b):
+                continue
+            key = _ws_key(a)
+            prev = changes.get(key)
+            if prev is not None:
+                sa, sb, sp = _line_script(a), _line_script(b), _line_script(prev)
+                if sa and sp == sa and sb != sa:
+                    continue
+            changes[key] = b
+    if not changes:
+        return False
+    seen = set()
+    changed = False
+    for m in members:
+        for cell in locs[m].get("cells") or []:
+            cid = id(cell)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            orig = cell.get("text") or ""
+            key = _ws_key(orig)
+            if key in changes:
+                _set_cell(cell, changes[key])
+                changed = True
+                continue
+            parts = _excel_tokens(orig)
+            if not parts:
+                continue
+            out = [changes.get(_ws_key(p), p) for p in parts]
+            new_T = "\n".join(out)
+            if new_T != orig:
+                _set_cell(cell, new_T)
+                changed = True
+    return changed
+
+
+def locate_excel_find(sheets, find, rep=""):
+    find = str(find or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not find:
+        return None
+    for loose, kind_cell, kind_span in (
+        (False, "hit", "hit-span"),
+        (True, "hit-loose", "hit-span-loose"),
+    ):
+        hit = _locate_cells(sheets, find, rep, loose, kind_cell)
+        if hit:
+            return hit
+        hit = _locate_rows(sheets, find, loose, kind_span)
+        if hit:
+            return hit
+        hit = _locate_nearby(sheets, find, loose, kind_span)
+        if hit:
+            return hit
+    return None
+
+
+def _locate_cells(sheets, find, rep, loose, kind):
+    rx = loose_regex(find) if loose else None
+    if loose and rx is None:
+        return None
+    for sh in sheets:
+        for ri, row in enumerate(sh["rows"]):
+            for cell in row["cells"]:
+                t = cell["text"]
+                if not t:
+                    continue
+                if not loose:
+                    p = t.find(find)
+                    if p < 0:
+                        continue
+                    loc = {"kind": kind, "cells": [cell], "sh": sh, "ri": ri}
+                    if p == 0 and t.strip() == find.strip() and _is_label_fill(find, rep, t):
+                        loc["label_fill"] = True
+                    return loc
+                m = rx.search(t)
+                if not m:
+                    continue
+                loc = {"kind": kind, "cells": [cell], "sh": sh, "ri": ri}
+                if m.start() == 0 and t.strip() == find.strip() and _is_label_fill(find, rep, t):
+                    loc["label_fill"] = True
+                return loc
+    return None
+
+
+def _locate_rows(sheets, find, loose, kind):
+    rx = loose_regex(find) if loose else None
+    if loose and rx is None:
+        return None
+    for sh in sheets:
+        for row in sh["rows"]:
+            cells = row["cells"]
+            if not cells:
+                continue
+            joined = _join_row(cells)
+            if not loose:
+                if joined.find(find) >= 0:
+                    return {"kind": kind, "cells": cells, "row": row}
+            elif rx.search(joined):
+                return {"kind": kind, "cells": cells, "row": row}
+    return None
+
+
+def _locate_nearby(sheets, find, loose, kind):
+    rx = loose_regex(find) if loose else None
+    if loose and rx is None:
+        return None
+    for sh in sheets:
+        for row in sh["rows"]:
+            for group in _nearby_groups(row["cells"], MAX_SPAN):
+                joined = SEP_ROW.join(c["text"] for c in group)
+                if not loose:
+                    if joined.find(find) >= 0:
+                        return {"kind": kind, "cells": list(group), "row": row}
+                elif rx.search(joined):
+                    return {"kind": kind, "cells": list(group), "row": row}
+    return None
 
 
 def _is_label_fill(find, rep, cell_text):

@@ -5,7 +5,7 @@ from pathlib import Path
 from .config import TASKS_DIR, SCRIPTS_DIR, PYEXE, LLM_TIMEOUT_CLASSIFY, LLM_TIMEOUT_SECTION, PLAN_CONCURRENCY, atomic_replace, resolve_gemini, compare_model_profiles, model_family, COMPARE_FAMS, OPINION_FIELDS, fam_tag, scan_pdf_settings
 from .llm import chat, extract_json, extract_json_lenient, now_str, created_key, LlmError
 from . import matcher as M
-from .opinion_extract import ALLOWED_OPINION_EXT, AUDIO_EXT, ensure_txt as extract_to_txt
+from .opinion_extract import ALLOWED_OPINION_EXT, AUDIO_EXT, OPINION_EXT_HINT, ensure_txt as extract_to_txt
 from .pdf_app import (
     ALLOWED_APP_EXT, APP_EXT_HINT, EXCEL_APP_EXT, WORD_APP_EXT,
     SCAN_OCR_TIMEOUT_S, SCAN_OCR_PAGE_CONCURRENCY,
@@ -22,9 +22,21 @@ from .edit_validate import (
     validate_structured_edits, clauses_from_edits, sanitize_declaring_company_edits,
     sanitize_identity_edits, retarget_pre_return_title_edits,
     sanitize_paper_author_edits, sanitize_editorial_board_edits,
-    sanitize_grounded_edits,
+    sanitize_grounded_edits, sanitize_invented_edu_edits, collapse_duplicate_find_edits, flag_title_conflicts,
+    drop_noop_edits,
 )
-from .manual_fill import promote_unknown_to_manual_edits, extract_anchor, locate_anchor, is_rewrite_from_book
+from .manual_fill import (
+    promote_unknown_to_manual_edits, extract_anchor, locate_anchor, is_rewrite_from_book,
+    realize_product_promo_edits,
+    fill_explicit_before_after_edits, expand_profile_block_edits,
+    expand_job_duty_contrib_edits, collapse_linked_duty_edits, align_related_peer_edits,
+    locate_job_duty_block,
+    realize_rewrite_question_edits, should_pair_duty_contrib,
+    scrub_fit_too_small_edits, split_fit_too_small_edits,
+    build_fit_rewrite_messages, absorb_fit_rewrite_edits, _dedupe_fit_jobs,
+    unfixed_fit_job_notes,
+    sync_gemini_with_replace, clip_edits_to_located_span,
+)
 from .form_kind import classify as classify_form
 from .wecom_locate import fill_app_identity, identity_of
 from .hj_form import (
@@ -36,6 +48,16 @@ from .inline_opinions import (
     INLINE_OP_NAME, NO_OPINION_MSG, extract_inline_opinion_text, split_inline_units,
     extract_comment_items, merge_comment_items, format_inline_opinions,
     is_column_wide_opinion, count_project_rows,
+    extract_red_comment_items, maybe_rewrite_red_opinion_txt, strip_red_opinion_runs,
+    word_text_skipping_red_opinions, WORD_EXT as INLINE_WORD_EXT,
+)
+from .plan_link import (
+    absorb_link_edits, attach_clause_meta, build_link_messages,
+    clip_edits_to_section_span,
+    expand_multi_location_clauses, expand_same_token_edits,
+    expand_truncated_find_edits,
+    is_link_opinion, is_merge_dup_opinion, prune_deferred_leftovers,
+    should_run_link_pass,
 )
 
 SECTION_FILES = {
@@ -436,11 +458,18 @@ TITLE_COLON = re.compile(
     r"^[\u4e00-\u9fa5A-Za-z0-9《》「」\"“”（）()、]{4,40}[：:]"
 )
 _OP_PARA_DIR = re.compile(
-    r"补充|填写|写到|改为|按照|请将|须|应|不少于|不全|要求|梳理|删除|调整|提升|重写|规范|排序"
+    r"补充|填写|写到|改为|按照|请将|须|应|不少于|不全|要求|梳理|删除|调整|提升|重写|规范|排序|"
+    r"建议补充|建议增加|关联性不够|模板化|技术迁移"
+)
+_PACKED_BREAK = re.compile(
+    r"(?<=[。！？；])(?=(?:申报人|文本语言|引进企业基本情况|部分技术效果))"
 )
 _CLAUSE_SKIP_LINE = re.compile(
     r"^(审查意见|仅供参考|日期\s*[:：]|专家老师|项目申报书|意见条款)"
 )
+_BEFORE_MARK = re.compile(r"修改前\s*[：:]")
+_AFTER_MARK = re.compile(r"修改后\s*[：:]")
+_CIRCLED_ITEM = re.compile(r"^[①②③④⑤⑥⑦⑧⑨⑩]")
 
 def norm_sid(s) -> str:
     s = str(s or "").strip().upper().strip("[]() ")
@@ -465,6 +494,18 @@ def _chunk_has_item(cur) -> bool:
 
 def _chunk_has_title(cur) -> bool:
     return any(TITLE_COLON.match(x.strip()) for x in cur if str(x).strip())
+
+
+def _before_after_state(cur) -> str:
+    """当前块处于年转模板「修改前」或「修改后」正文中时，①②③ 不得切开。"""
+    blob = "\n".join(str(x) for x in (cur or []))
+    b = list(_BEFORE_MARK.finditer(blob))
+    if not b:
+        return ""
+    a = list(_AFTER_MARK.finditer(blob))
+    last_b = b[-1].start()
+    last_a = a[-1].start() if a else -1
+    return "after" if last_a > last_b else "before"
 
 
 def _split_inline_numbered(text: str) -> list[str]:
@@ -515,6 +556,12 @@ def _split_items(blk: str) -> list:
             continue
         # 已是编号条目时，下一条编号必须切开。短句如「3.承担项目需要证明材料;」
         # 以前因不足 20 字被粘到下一条，导致「论文重新梳理」丢失。
+        # 「修改前/修改后」正文里的 ①②③ 只是申报书栏目，不是新条款。
+        pair_state = _before_after_state(cur)
+        circled_in_pair = bool(pair_state and _CIRCLED_ITEM.match(s))
+        if circled_in_pair:
+            cur.append(line)
+            continue
         if ITEM_HEAD.match(s) and cur and (_chunk_has_item(cur) or len("".join(cur).strip()) >= 20):
             push()
         elif TITLE_COLON.match(s) and cur and (
@@ -553,6 +600,17 @@ def _split_items(blk: str) -> list:
     return expanded
 
 
+def _split_packed_opinion_para(s: str) -> list[str]:
+    """同一段里挤了两件独立事（截图 OCR 常见）：在句号后按话题切开。"""
+    raw = str(s or "").strip()
+    if len(raw) < 90:
+        return [raw] if raw else []
+    parts = [p.strip() for p in _PACKED_BREAK.split(raw) if p.strip()]
+    if len(parts) >= 2 and sum(1 for p in parts if len(p) >= 24) >= 2:
+        return parts
+    return [raw]
+
+
 def _split_opinion_paragraphs(text: str) -> list[str]:
     """无编号的手写/Word 意见按独立段落切开，避免三条要求合成一条。"""
     raw = str(text or "").strip()
@@ -560,7 +618,7 @@ def _split_opinion_paragraphs(text: str) -> list[str]:
         return []
     paras = [p.strip() for p in re.split(r"\n+", raw) if p.strip()]
     if len(paras) < 2:
-        return [raw]
+        return _split_packed_opinion_para(raw)
     independent, buf = [], []
 
     def buf_has_opinion() -> bool:
@@ -579,7 +637,11 @@ def _split_opinion_paragraphs(text: str) -> list[str]:
             buf.append(p)
     if buf:
         independent.append("\n".join(buf))
-    return independent if len(independent) >= 2 else [raw]
+    chunks = independent if len(independent) >= 2 else [raw]
+    flat = []
+    for c in chunks:
+        flat.extend(_split_packed_opinion_para(c))
+    return flat if flat else [raw]
 
 
 def clause_display(src: dict | None, fallback: str = "") -> str:
@@ -657,10 +719,7 @@ def absorb_plan_edits(edits, plan, items, items_by_cid, sec, app_no, fam_field: 
         item["_sec"] = sec
         item["section"] = sec
         item["appNo"] = app_no
-        item["opinion"] = (src["opinion"] if src else "") or item.get("opinion") or item.get("clause") or ""
-        item["opName"] = (src.get("opName") if src else "") or item.get("opName") or ""
-        item["clauseId"] = (src["cid"] if src else "") or str(item.get("clauseId") or "")
-        item["clause"] = clause_display(src, str(item.get("clause") or ""))
+        attach_clause_meta(item, src)
         if fam_field:
             item[fam_field] = str(item.get("replace") or "")
         edits.append(item)
@@ -721,6 +780,11 @@ class TaskStore:
         if len(t["log"]) > 600: del t["log"][: len(t["log"]) - 600]
         self.persist(t)
 
+    def llm_retry_log(self, t, prefix: str):
+        def _cb(msg):
+            self.log(t, "🔄 " + str(prefix or "") + str(msg))
+        return _cb
+
     def list_meta(self):
         from .apikeys import is_openapi_task, openapi_label
         arr = sorted(self.tasks.values(), key=lambda x: created_key(x.get("createdAt")), reverse=True)
@@ -770,7 +834,7 @@ class TaskStore:
             raise ValueError("申报书必须为 " + APP_EXT_HINT)
         for o in ops:
             if ext_of(sanitize(o.get("name", ""))) not in ALLOWED_OPINION_EXT:
-                raise ValueError("意见类型不支持（Word / Excel / 图片 / 录音 / txt / md）: " + str(o.get("name")))
+                raise ValueError("意见类型不支持（" + OPINION_EXT_HINT + "）: " + str(o.get("name")))
         tid = rid(); d = self.tdir(tid)
         (d / "input").mkdir(parents=True, exist_ok=True)
         aname = sanitize(apps["name"])
@@ -781,7 +845,10 @@ class TaskStore:
         op_names = []
         for o in ops:
             n = sanitize(o["name"])
-            (d / "input" / n).write_bytes(__import__("base64").b64decode(o.get("dataB64") or ""))
+            raw_op = __import__("base64").b64decode(o.get("dataB64") or "")
+            if ext_of(n) == ".pdf":
+                sniff_pdf(raw_op, n)
+            (d / "input" / n).write_bytes(raw_op)
             op_names.append(n)
         app_meta = {"name": aname, "no": app_no_of(aname), "workDocx": work_docx_name(aname), "inputName": aname}
         given_mode = str(apps.get("mode") or "").strip().upper()
@@ -923,9 +990,21 @@ class TaskStore:
                 else:
                     if ext in AUDIO_EXT:
                         self.log(t, "正在用 Gemini 转写录音 " + f + " …")
-                    await extract_to_txt(work_input / f, target)
+                    elif ext == ".pdf":
+                        self.log(t, "正在提取意见 PDF " + f + " …")
+                    await extract_to_txt(work_input / f, target, log_fn=lambda msg: self.log(t, msg))
                     if ext in AUDIO_EXT:
                         self.log(t, "录音已转写为修改意见 " + f + " → txt/" + target.name)
+                    elif f != app_name:
+                        n_red = maybe_rewrite_red_opinion_txt(work_input / f, target)
+                        if n_red:
+                            self.log(
+                                t,
+                                "已从意见文件「" + f + "」正文红字抽出 " + str(n_red)
+                                + " 条修改意见（不按申报书全文切条）",
+                            )
+                        else:
+                            self.log(t, "已提取 " + f + " → txt/" + target.name)
                     else:
                         self.log(t, "已提取 " + f + " → txt/" + target.name)
             except Exception as e:
@@ -940,6 +1019,7 @@ class TaskStore:
         if not t.get("opinions"):
             src = work_input / app_name
             text, n_cmt = "", 0
+            pdf_items, word_items = [], []
             if ext_of(app_name) == ".pdf" and t.get("app", {}).get("pdfKind") == "scanned":
                 ocr_txt = txt_dir / (stem_of(app_name) + ".txt")
                 if ocr_txt.exists():
@@ -977,7 +1057,32 @@ class TaskStore:
             (txt_dir / (stem_of(INLINE_OP_NAME) + ".txt")).write_text(text, encoding="utf-8")
             t["opinions"] = [{"name": INLINE_OP_NAME}]
             t["inlineOpinions"] = True
-            self.log(t, "未上传意见文档，已从申报书标注栏提取 " + str(n_cmt) + " 条修改意见")
+            used_red = (
+                n_cmt
+                and not pdf_items
+                and not word_items
+                and ext_of(str(src.name or app_name)) in INLINE_WORD_EXT
+                and bool(extract_red_comment_items(src))
+            )
+            if used_red:
+                self.log(t, "未上传意见文档，已从申报书正文红字提取 " + str(n_cmt) + " 条修改意见")
+                app_txt = txt_dir / (stem_of(app_name) + ".txt")
+                cleaned = word_text_skipping_red_opinions(src)
+                stripped = False
+                try:
+                    stripped = bool(strip_red_opinion_runs(src))
+                except Exception:
+                    stripped = False
+                if stripped:
+                    try:
+                        await extract_to_txt(src, app_txt)
+                    except Exception:
+                        stripped = False
+                if (not stripped) and cleaned:
+                    app_txt.write_text(cleaned, encoding="utf-8")
+                self.log(t, "已去掉申报书正文中的红字夹注，修改前按原稿定位")
+            else:
+                self.log(t, "未上传意见文档，已从申报书标注栏提取 " + str(n_cmt) + " 条修改意见")
         self._classify_prepared(t)
         self.persist(t)
 
@@ -1131,10 +1236,33 @@ class TaskStore:
             loc, loc_hint = locate_anchor(
                 app_text, extract_anchor(opinion), section=sec, opinion=opinion + " " + clause,
             )
+            if should_pair_duty_contrib(opinion + clause, loc, app_text):
+                block, bh = locate_job_duty_block(app_text, loc or extract_anchor(opinion) or "")
+                if block:
+                    loc, loc_hint = block, (bh or loc_hint)
             if loc:
-                lines.append("定位锚点（申报书原文，find 必须覆盖此句）：" + re.sub(r"\s+", " ", loc)[:220])
+                blob_op = opinion + " " + clause
+                cap = 500 if ("①职务职责" in loc and "②贡献" in loc) else 220
+                if is_link_opinion(blob_op) or is_merge_dup_opinion(blob_op):
+                    cap = 800
+                lines.append("定位锚点（申报书原文，find 必须覆盖此句）：" + re.sub(r"\s+", " ", loc)[:cap])
             if loc_hint:
                 lines.append("所在位置：" + loc_hint)
+            if should_pair_duty_contrib(opinion + clause, loc, app_text):
+                lines.append("【①②同改】改该工作经历的①职务职责或②贡献时，必须同时按已改那段的方向改写另一段，禁止只改其中一段，禁止留下旧口径。")
+            blob_op = opinion + " " + clause
+            if is_merge_dup_opinion(blob_op):
+                lines.append(
+                    "【整合】至少两条独立 edit（clauseId 仍用 "
+                    + cid
+                    + "）：一条覆盖核心成果/研究方向概述整段，一条覆盖创新成果对应段（可按成果分条）。禁止只改过渡句。"
+                )
+            elif is_link_opinion(blob_op):
+                lines.append(
+                    "【同意见多定位】本章凡出现该意见涉及的名称/专业/事实，须各出一条独立 edit（clauseId 仍用 "
+                    + cid
+                    + "）。禁止只改标注所在的一句。"
+                )
             if is_rewrite_from_book(opinion + clause):
                 lines.append(
                     "【强制改正文】用申报书已有产品称谓、应用场景、合作单位类型改写定位句，"
@@ -1159,14 +1287,39 @@ class TaskStore:
             "身份栏与库不一致时保持申报书原文，写入 leftovers，不要产出 edit。"
             "意见【回国前职务】只改「回国(来华)前职务」栏的中文/英文职务值，"
             "find 必须含「回国(来华)前职务」；禁止改下一栏「相当于国内职务情况」。"
+            "若「修改前」原文只出现在「重要履历/重要经历」而不在回国前职务栏，则改该履历句，"
+            "不得改「相当于国内职务」格里的副教授等职称。"
+            "「修改前」只用于定位，禁止把修改前正文再拆成条款，禁止产出 find=replace 的空改。"
+            "领域/职责不匹配类疑问（合适吗/怎么会/专业对口）必须产出 edit，但禁止按光学/机电/算法等"
+            "写死专业去换词。从本条意见拆出被否定的事与应对齐的角色；①只写改后职责；②每一句成果"
+            "必须是该角色做得出的。禁止只换主语（系统→仪器、架构→模块）而把旧行当的指标原句留下；"
+            "数字仅当仍表示同一类量才保留，对象变了就删数字改定性，不准另编百分比。"
+            "工作经历只要改①职务职责或②贡献，find 须覆盖同一条工作经历的①职务职责和②贡献，"
+            "replace 两段都要改，禁止只改其中一段；改完②里不得还在陈述意见刚否定的那种事。"
+            "②贡献必须写成跟①同向的完整成果段，禁止「按已改方向同步」或只把①里几个词抄进②。"
+            "同一条工作经历、同一意见只留一条①②：①以改对的那份为准，②必须跟这份①，禁止两套方向并排。"
+            "无论有序号还是无序号，前后段只要有关联（①②、概述与分条、核心成果与创新成果），"
+            "改了其中一段，另一段必须按已经改好的方向改，禁止另一套口径并排。"
+            "find 不得跨到下一格（是否属于以下领域、主要研究类型、勾选行）。"
+            "切合/过渡/脱节/主业不符/A vs B 类意见禁止最小改动。从本条意见拆出源口径与目标口径；"
+            "find 须覆盖仍在讲源口径的整段小节（制定目标依据、工作计划三年目标、基本情况①②③），禁止只改标题。"
+            "replace 按目标口径改写该小节，必须覆盖 find 的全部小节与换行层次，禁止只改标题删掉第一年等后文。"
+            "源口径经历若保留必须写出可核验的过渡。"
+            "禁止只在原句插入目标领域词（删掉新插入的词后句子仍是源口径即不合格）。"
+            "禁止改头不改尾：前半句换成目标口径、后半句源口径指标原句还在。"
+            "原文数字、电压、电阻、良率必须跟原对象，禁止接到新插入的目标领域名词上；"
+            "过渡写「源平台能力迁移至目标产品」，禁止「源口径数字+目标产品名」的伪概念。"
+            "基本情况①②③中仍是源口径的段落都必须改，禁止只改③、①②原样。"
             "「单位是？」出现在经费栏时，按填表须知补「万元」，不要当成无法修改的疑问。"
             "更新同一篇论文的题名、期刊或年份时，必须保留申报书原文的作者排序和角色"
             "（如 12*/12、通讯作者）。不得改成 1/1、第一作者、共同第一作者或「第一作者兼通讯作者」。"
             "位次大于 1 且带 * 时只写通讯作者。人才库作者排序与原文冲突时以申报书原文为准。"
             "意见要求列出核心期刊编委时，只能写入申报书或人才库已写明的编委、主编、客座编辑任职，"
             "并锚定「4.其他」栏。禁止把审稿专家、发表期刊或未出现的主编头衔写成编委。"
-            "意见要求补充产品名称、应用推广或成果转化依托单位时，必须改定位句，"
-            "用申报书已有产品/场景/合作单位类型写具体，禁止因缺型号或公司全称而只写 leftovers。"
+            "意见要求补充产品名称、应用推广或成果转化依托单位时，必须改定位句正文，"
+            "禁止只改章节小标题；用申报书已有产品/场景/合作单位类型写具体，禁止因缺型号或公司全称而只写 leftovers。"
+            "意见写缺少本科时：仅当人才库或申报书学历表已有学士/Bachelor 才可增行；"
+            "库中只有硕士/博士或仅写本硕连读的，写入 leftovers，禁止把硕士开始时间拆成一行学士，禁止编造结束日期。"
             "期刊英文名保持申报书原文，禁止括注中文译名。"
             "禁止「显著」等空泛程度词。"
             "量化数字、公司全称只能来自申报书、人才库或附件；无数据时用定性白描，"
@@ -1294,7 +1447,11 @@ class TaskStore:
         clauses = []
         classify_err = ""
         try:
-            c_resp = await chat(self.build_classify_messages(blocks, hj=hj), json_mode=True, timeout_s=LLM_TIMEOUT_CLASSIFY, model=t.get("model"))
+            c_resp = await chat(
+                self.build_classify_messages(blocks, hj=hj), json_mode=True,
+                timeout_s=LLM_TIMEOUT_CLASSIFY, model=t.get("model"),
+                on_retry=self.llm_retry_log(t, "【分类】"),
+            )
             cj = extract_json_lenient(c_resp["content"])
             clauses = parse_classify_clauses(cj, blocks, hj, allowed_sec)
         except Exception as e:
@@ -1333,6 +1490,7 @@ class TaskStore:
             clauses = expand_qm_work_plan_clauses(clauses)
             clauses = expand_qm_paper_project_clauses(clauses)
             clauses = expand_qm_mixed_profile_clauses(clauses)
+        clauses = expand_multi_location_clauses(clauses, hj=hj)
         clauses = annotate_column_wide_clauses(clauses, texts["appText"])
         # 2) 兜底覆盖：LLM 漏掉的来源意见补一条，避免「意见未被提取/未修改」
         if clauses:
@@ -1440,6 +1598,7 @@ class TaskStore:
                 r = await chat(
                     self.build_section_plan_messages(sec, batch_items, texts["appText"], pool_text, attach_text, hj=hj),
                     json_mode=True, timeout_s=LLM_TIMEOUT_SECTION, model=model_id,
+                    on_retry=self.llm_retry_log(t, "【" + log_label + "·" + tag + "】"),
                 )
                 plan = extract_json_lenient(r["content"])
                 n_e = len(plan.get("edits") or []) if isinstance(plan, dict) else 0
@@ -1510,10 +1669,7 @@ class TaskStore:
                     item["_sec"] = s["sec"]
                     item["section"] = s["sec"]
                     item["appNo"] = app_no
-                    item["clause"] = clause_display(src, str(item.get("clause") or ""))
-                    item["opinion"] = (src["opinion"] if src else "") or item.get("opinion") or item.get("clause") or ""
-                    item["opName"] = (src.get("opName") if src else "") or item.get("opName") or ""
-                    item["clauseId"] = (src["cid"] if src else "") or str(item.get("clauseId") or "")
+                    attach_clause_meta(item, src)
                     edits.append(item)
                 for lv in ((s["plan"].get("leftovers") if isinstance(s.get("plan"), dict) else None) or []):
                     leftovers.append("【" + tag + "·" + s["sec"] + "】" + str(lv))
@@ -1663,13 +1819,16 @@ class TaskStore:
                 edits.append(apply_hits(extra, hits, fam))
 
         leftovers = []
-        missing_clauses = [c for c in clauses if not clause_covered(c, edits, leftovers)]
-        if missing_clauses:
+        tag = fam_tag(primary_fam)
+
+        async def supplement_uncovered(reason: str) -> int:
+            missing_clauses = [c for c in clauses if not clause_covered(c, edits, leftovers)]
+            if not missing_clauses:
+                return 0
             miss_ids = "、".join(norm_sid(c.get("sourceId") or c.get("cid")) for c in missing_clauses[:8])
             if len(missing_clauses) > 8:
                 miss_ids += "…"
-            self.log(t, "计划未覆盖 " + str(len(missing_clauses)) + " 条意见（" + miss_ids + "），按章节补发专项计划…")
-            tag = fam_tag(primary_fam)
+            self.log(t, reason + str(len(missing_clauses)) + " 条意见（" + miss_ids + "），按章节补发专项计划…")
             by_miss_sec: dict[str, list] = {}
             for c in missing_clauses:
                 sec = str(c.get("section") or "其他")
@@ -1685,6 +1844,7 @@ class TaskStore:
                         r = await chat(
                             self.build_section_plan_messages(sup_sec, batch, texts["appText"], pool_text, attach_text, hj=hj),
                             json_mode=True, timeout_s=LLM_TIMEOUT_SECTION, model=primary_id,
+                            on_retry=self.llm_retry_log(t, "【专项·" + label + "】"),
                         )
                         sup_plan = extract_json_lenient(r["content"])
                         sup_n = 0
@@ -1726,6 +1886,9 @@ class TaskStore:
                 msg = "【意见未覆盖】" + sid + " " + str(c.get("clause") or "")[:50] + "：" + excerpt
                 leftovers.append("【" + tag + "·" + sec + "】" + msg)
                 self.log(t, "兜底遗留未覆盖意见：" + sid)
+            return total_sup
+
+        await supplement_uncovered("计划未覆盖 ")
 
         seen_lo = set()
         for fam in [primary_use] + [f for f in COMPARE_FAMS if f != primary_use]:
@@ -1736,20 +1899,38 @@ class TaskStore:
                 seen_lo.add(key)
                 leftovers.append(lv)
         fill_empty_opinions(edits, leftovers)
+        edits, n_sent = expand_truncated_find_edits(edits, texts.get("appText") or "")
+        if n_sent:
+            self.log(t, "定位原文已补全完整句：" + str(n_sent) + " 条")
         hj_mode = is_hj_app(
             str((t.get("app") or {}).get("mode") or ""),
             texts.get("appText") or "",
             str(t.get("app", {}).get("name") or ""),
         )
         edits, struct_issues = validate_structured_edits(edits, clauses, texts["appText"], hj=hj_mode)
+        n_before_head = len(edits)
+        head_sup = await supplement_uncovered("小标题过滤后未覆盖 ")
+        if head_sup or len(edits) != n_before_head:
+            edits, extra_after_head = validate_structured_edits(edits, clauses, texts["appText"], hj=hj_mode)
+            struct_issues.extend(extra_after_head)
+            for c in clauses:
+                if clause_covered(c, edits, leftovers):
+                    continue
+                sid = norm_sid(c.get("sourceId") or c.get("cid"))
+                sec = str(c.get("section") or "其他")
+                excerpt = " ".join(str(c.get("opinion") or "").split())[:220]
+                msg = "【意见未覆盖】" + sid + " " + str(c.get("clause") or "")[:50] + "：" + excerpt
+                leftovers.append("【" + tag + "·" + sec + "】" + msg)
+                self.log(t, "兜底遗留未覆盖意见：" + sid)
         _wp_retry_tags = ("【工作计划漏改】", "【研发目标漏改】", "【关键问题拆分】", "【可行性论证漏改】")
         wp_retry = [m for m in struct_issues if any(str(m).startswith(t) for t in _wp_retry_tags)]
         if wp_retry and not hj_mode:
             wp_items = []
             for c in clauses:
                 op = str(c.get("opinion") or "")
-                sec = remap_qm_section(str(c.get("section") or ""), str(c.get("clause") or ""), op)
-                if sec == "工作计划" or re.search(
+                orig = str(c.get("section") or "").strip()
+                sec = remap_qm_section(orig, str(c.get("clause") or ""), op)
+                if orig == "工作计划" or sec == "工作计划" or re.search(
                     r"重新拆分|三个技术问题|政策|市场|技术发展趋势|可行性论证|拟解决的关键技术",
                     op, re.I,
                 ):
@@ -1760,6 +1941,7 @@ class TaskStore:
                     r = await chat(
                         self.build_section_plan_messages("工作计划", wp_items, texts["appText"], pool_text, attach_text, hj=False),
                         json_mode=True, timeout_s=LLM_TIMEOUT_SECTION, model=primary_id,
+                        on_retry=self.llm_retry_log(t, "【专项·工作计划】"),
                     )
                     wp_plan = extract_json_lenient(r["content"])
                     wp_n = 0
@@ -1810,6 +1992,7 @@ class TaskStore:
                     r = await chat(
                         self.build_section_plan_messages("其他", sup_items, texts["appText"], pool_text, attach_text, hj=False),
                         json_mode=True, timeout_s=LLM_TIMEOUT_SECTION, model=primary_id,
+                        on_retry=self.llm_retry_log(t, "【专项·其他·用人单位】"),
                     )
                     sup_plan = extract_json_lenient(r["content"])
                     sup_n = 0
@@ -1854,6 +2037,7 @@ class TaskStore:
                     r = await chat(
                         self.build_section_plan_messages("项目", col_items, texts["appText"], pool_text, attach_text, hj=False),
                         json_mode=True, timeout_s=LLM_TIMEOUT_SECTION, model=primary_id,
+                        on_retry=self.llm_retry_log(t, "【专项·项目】"),
                     )
                     col_plan = extract_json_lenient(r["content"])
                     edits, col_n = absorb_plan_edits(
@@ -1878,6 +2062,7 @@ class TaskStore:
                     r = await chat(
                         self.build_section_plan_messages("工作", title_items, texts["appText"], pool_text, attach_text, hj=False),
                         json_mode=True, timeout_s=LLM_TIMEOUT_SECTION, model=primary_id,
+                        on_retry=self.llm_retry_log(t, "【专项·工作】"),
                     )
                     title_plan = extract_json_lenient(r["content"])
                     edits, title_n = absorb_plan_edits(
@@ -1896,12 +2081,105 @@ class TaskStore:
             extra_names.append(hit.get("enterprise"))
         edits, co_issues = sanitize_declaring_company_edits(edits, texts["appText"], extra_names)
         struct_issues.extend(co_issues)
-        edits, g_issues = sanitize_grounded_edits(edits, texts["appText"], pool_text)
+        edits, g_issues = sanitize_grounded_edits(edits, texts["appText"], pool_text, clauses)
         struct_issues.extend(g_issues)
+        edits, edu_issues = sanitize_invented_edu_edits(edits, texts["appText"], pool_text, clauses)
+        struct_issues.extend(edu_issues)
+        edits, prod_fix = realize_product_promo_edits(edits, clauses, texts["appText"])
+        struct_issues.extend(prod_fix)
         edits, id_issues = sanitize_identity_edits(edits, texts["appText"])
         struct_issues.extend(id_issues)
         edits, title_fix = retarget_pre_return_title_edits(edits, texts["appText"])
         struct_issues.extend(title_fix)
+        edits, dup2 = collapse_duplicate_find_edits(edits)
+        struct_issues.extend(dup2)
+        edits, cf2 = flag_title_conflicts(edits)
+        struct_issues.extend(cf2)
+        edits, noop2 = drop_noop_edits(edits, clauses)
+        struct_issues.extend(noop2)
+        edits, rw_fix = realize_rewrite_question_edits(edits, clauses, texts["appText"])
+        struct_issues.extend(rw_fix)
+        edits, leftovers, ba_n = fill_explicit_before_after_edits(
+            clauses, edits, leftovers, texts["appText"], app_no=app_no, hj=hj_mode,
+        )
+        if ba_n:
+            self.log(t, "按「修改前/修改后」补写 " + str(ba_n) + " 条编辑")
+        edits, prof_issues = expand_profile_block_edits(edits, texts["appText"])
+        struct_issues.extend(prof_issues)
+        edits, fit_issues, pending_fit = split_fit_too_small_edits(edits, clauses, texts["appText"])
+        struct_issues.extend(fit_issues)
+        edits, n_sec = clip_edits_to_section_span(edits)
+        if n_sec:
+            self.log(t, "定位原文已裁掉下一栏目：" + str(n_sec) + " 条")
+        edits, span_issues = clip_edits_to_located_span(edits)
+        struct_issues.extend(span_issues)
+        edits, duty_issues = expand_job_duty_contrib_edits(edits, texts["appText"])
+        struct_issues.extend(duty_issues)
+        edits, span_issues = clip_edits_to_located_span(edits)
+        struct_issues.extend(span_issues)
+        edits, pair_issues = collapse_linked_duty_edits(edits, texts["appText"])
+        struct_issues.extend(pair_issues)
+        edits, rel_issues = align_related_peer_edits(edits, texts["appText"])
+        struct_issues.extend(rel_issues)
+        edits, tok_n = expand_same_token_edits(edits, texts["appText"])
+        if tok_n:
+            self.log(t, "同意见多定位（相同用词）：补 " + str(tok_n) + " 条")
+        if should_run_link_pass(clauses, leftovers):
+            self.log(t, "同意见多定位：对照全文查其它联动位置…")
+            try:
+                r = await chat(
+                    build_link_messages(clauses, edits, leftovers, texts["appText"]),
+                    json_mode=True, timeout_s=LLM_TIMEOUT_SECTION, model=primary_id,
+                    on_retry=self.llm_retry_log(t, "【同意见多定位】"),
+                )
+                link_plan = extract_json_lenient(r["content"])
+                edits, n_link = absorb_link_edits(
+                    edits, link_plan, clauses, texts["appText"],
+                    app_no=app_no, fam_field=OPINION_FIELDS[primary_fam],
+                )
+                self.log(t, "同意见多定位补回 " + str(n_link) + " 条编辑")
+                if n_link:
+                    edits, duty_more = expand_job_duty_contrib_edits(edits, texts["appText"])
+                    struct_issues.extend(duty_more)
+                    edits, pair_more = collapse_linked_duty_edits(edits, texts["appText"])
+                    struct_issues.extend(pair_more)
+                    edits, rel_more = align_related_peer_edits(edits, texts["appText"])
+                    struct_issues.extend(rel_more)
+            except Exception as e:
+                self.log(t, "同意见多定位失败：" + str(e)[:150])
+        leftovers = prune_deferred_leftovers(leftovers, edits)
+        edits, dup3 = collapse_duplicate_find_edits(edits)
+        struct_issues.extend(dup3)
+        edits, fit_late, pending2 = split_fit_too_small_edits(edits, clauses, texts["appText"])
+        pending_fit = _dedupe_fit_jobs(list(pending_fit or []) + list(pending2 or []))
+        if pending_fit:
+            self.log(t, "切合度改幅不足，强制补写 " + str(len(pending_fit)) + " 段…")
+            try:
+                r = await chat(
+                    build_fit_rewrite_messages(pending_fit, texts["appText"]),
+                    json_mode=True, timeout_s=LLM_TIMEOUT_SECTION, model=primary_id,
+                    on_retry=self.llm_retry_log(t, "【切合度补写】"),
+                )
+                fit_plan = extract_json_lenient(r["content"])
+                edits, n_fit = absorb_fit_rewrite_edits(
+                    edits, fit_plan, pending_fit, texts["appText"],
+                    app_no=app_no, fam_field=OPINION_FIELDS[primary_fam],
+                )
+                self.log(t, "切合度补写回 " + str(n_fit) + " 条编辑")
+            except Exception as e:
+                self.log(t, "切合度补写失败：" + str(e)[:150])
+        edits, n_sec_fit = clip_edits_to_section_span(edits)
+        if n_sec_fit:
+            self.log(t, "切合补写后已裁掉下一栏目：" + str(n_sec_fit) + " 条")
+        edits, span_fit = clip_edits_to_located_span(edits)
+        struct_issues.extend(span_fit)
+        edits, dup_fit = collapse_duplicate_find_edits(edits)
+        struct_issues.extend(dup_fit)
+        edits, fit_after = scrub_fit_too_small_edits(edits, clauses, texts["appText"])
+        struct_issues = [m for m in struct_issues if not str(m).startswith("【切合度改幅】")]
+        struct_issues.extend(fit_after)
+        if pending_fit:
+            struct_issues.extend(unfixed_fit_job_notes(pending_fit, edits))
         edits, au_issues = sanitize_paper_author_edits(edits)
         struct_issues.extend(au_issues)
         edits, eb_issues, leftovers = sanitize_editorial_board_edits(
@@ -1919,6 +2197,7 @@ class TaskStore:
             leftovers.append("【表内限字】" + msg)
         if n_cut:
             self.log(t, "已按申报书印刷上限压缩 " + str(len(n_cut)) + " 条超限修改意见")
+        edits = sync_gemini_with_replace(edits)
         for msg in check_replace_limits(edits, texts["appText"]):
             leftovers.append("【表内限字】" + msg)
         try:
@@ -1993,6 +2272,31 @@ class TaskStore:
             raise ValueError("各章节均未产出有效编辑")
         edits = relabel_edit_clauses(edits, clauses)
         edits = sort_edits_by_clauses(edits, clauses)
+        edits, rw_final = realize_rewrite_question_edits(edits, clauses, texts["appText"])
+        for msg in rw_final:
+            if msg not in leftovers:
+                leftovers.append(msg)
+            if msg not in struct_issues:
+                struct_issues.append(msg)
+        edits, edu_final = sanitize_invented_edu_edits(edits, texts["appText"], pool_text, clauses)
+        for msg in edu_final:
+            if msg not in leftovers:
+                leftovers.append(msg)
+            if msg not in struct_issues:
+                struct_issues.append(msg)
+        edits, leftovers, manual_n2 = promote_unknown_to_manual_edits(
+            clauses, edits, leftovers, texts["appText"], app_no=app_no, hj=hj_mode,
+        )
+        if manual_n2:
+            self.log(t, "落盘前未知信息转人工复核：" + str(manual_n2) + " 条")
+        edits, dup_final = collapse_duplicate_find_edits(edits)
+        for msg in dup_final:
+            if msg not in leftovers:
+                leftovers.append(msg)
+            if msg not in struct_issues:
+                struct_issues.append(msg)
+        if dup_final:
+            self.log(t, "落盘前合并重复定位：" + dup_final[0])
         pre_miss = annotate_edits_precheck(edits, texts["appText"])
         if pre_miss:
             self.log(t, "计划预检：" + str(pre_miss) + "/" + str(len(edits)) + " 条改前摘录未在申报书正文中匹配")
@@ -2035,9 +2339,18 @@ class TaskStore:
             self.log(t, "计划就绪：" + str(len(edits)) + " 条编辑 / " + str(len(leftovers)) + " 条遗留 —— 请在前端核对“修改前/修改后”，确认后才会写入文件")
             if t.get("autoApply") and (edits or leftovers):
                 actor = str(t.get("apiActor") or t.get("owner") or "开放API")
+                skipped = [e for e in (edits or []) if isinstance(e, dict) and e.get("conflict")]
+                apply_edits = [e for e in (edits or []) if not (isinstance(e, dict) and e.get("conflict"))]
+                if skipped:
+                    self.log(t, "自动确认已跳过 " + str(len(skipped)) + " 条职务冲突行，待人工勾选")
+                    leftovers = list(leftovers or [])
+                    leftovers.append(
+                        "【职务冲突·未自动写入】" + str(len(skipped))
+                        + " 条同一原文职务改写冲突，请在计划表勾选保留的一条"
+                    )
                 self.log(t, "开放 API 已开启自动确认，开始写入文件")
                 try:
-                    await self.apply_confirmed(t, edits, leftovers, actor=actor)
+                    await self.apply_confirmed(t, apply_edits, leftovers, actor=actor)
                 except ApplyBusy as e:
                     self.log(t, str(e))
         except ValueError as e:
@@ -2092,6 +2405,56 @@ class TaskStore:
                 self.log(t, msg)
                 if msg not in leftovers:
                     leftovers.append(msg)
+            apply_clauses = []
+            try:
+                p = Path(t["dir"]) / "work" / "tmp" / "plan.json"
+                if p.is_file():
+                    apply_clauses = (json.loads(p.read_text(encoding="utf-8")) or {}).get("clauses") or []
+            except Exception:
+                apply_clauses = []
+            edits, prof_fix = expand_profile_block_edits(edits, app_for_id)
+            for msg in prof_fix:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, fit_fix = scrub_fit_too_small_edits(edits, apply_clauses, app_for_id)
+            for msg in fit_fix:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, n_sec = clip_edits_to_section_span(edits)
+            if n_sec:
+                self.log(t, "落盘前定位原文已裁掉下一栏目：" + str(n_sec) + " 条")
+            edits, span_fix = clip_edits_to_located_span(edits)
+            for msg in span_fix:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, duty_fix = expand_job_duty_contrib_edits(edits, app_for_id)
+            for msg in duty_fix:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, span_fix = clip_edits_to_located_span(edits)
+            for msg in span_fix:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, pair_fix = collapse_linked_duty_edits(edits, app_for_id)
+            for msg in pair_fix:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, rel_fix = align_related_peer_edits(edits, app_for_id)
+            for msg in rel_fix:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, rw_fix = realize_rewrite_question_edits(edits, apply_clauses, app_for_id)
+            for msg in rw_fix:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
             edits, au_issues = sanitize_paper_author_edits(edits)
             for msg in au_issues:
                 self.log(t, msg)
@@ -2109,8 +2472,23 @@ class TaskStore:
                 self.log(t, msg)
                 if msg not in leftovers:
                     leftovers.append(msg)
-            edits, g_issues = sanitize_grounded_edits(edits, app_for_id, pool_blob)
+            edits, g_issues = sanitize_grounded_edits(edits, app_for_id, pool_blob, apply_clauses)
             for msg in g_issues:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, edu_issues = sanitize_invented_edu_edits(edits, app_for_id, pool_blob, apply_clauses)
+            for msg in edu_issues:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, prod_fix2 = realize_product_promo_edits(edits, apply_clauses, app_for_id)
+            for msg in prod_fix2:
+                self.log(t, msg)
+                if msg not in leftovers:
+                    leftovers.append(msg)
+            edits, rw_fix2 = realize_rewrite_question_edits(edits, apply_clauses, app_for_id)
+            for msg in rw_fix2:
                 self.log(t, msg)
                 if msg not in leftovers:
                     leftovers.append(msg)
@@ -2169,7 +2547,19 @@ class TaskStore:
                 str(t.get("app", {}).get("name") or ""),
             )
             clause_ctx = plan_clauses or clauses_from_edits(edits)
+            edits, n_sent = expand_truncated_find_edits(edits, app_text)
+            if n_sent:
+                self.log(t, "落盘前定位原文已补全完整句：" + str(n_sent) + " 条")
+            edits = sync_gemini_with_replace(edits)
             edits, struct_issues = validate_structured_edits(edits, clause_ctx, app_text, hj=hj_mode)
+            for c in clause_ctx:
+                if clause_covered(c, edits, leftovers + struct_issues):
+                    continue
+                sid = norm_sid(c.get("sourceId") or c.get("cid"))
+                excerpt = " ".join(str(c.get("opinion") or "").split())[:220]
+                struct_issues.append(
+                    "【意见未覆盖】" + sid + " " + str(c.get("clause") or "")[:50] + "：" + excerpt
+                )
             for msg in struct_issues:
                 tag_msg = msg if msg.startswith("【") else "【结构化校验】" + msg
                 if tag_msg not in leftovers:

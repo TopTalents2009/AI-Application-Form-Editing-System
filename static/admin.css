@@ -541,6 +541,43 @@ table.tbl td .api-secret{display:inline-block;max-width:100%;word-break:break-al
   .wecom-list,.wecom-stream{max-height:320px}
 }
 
+.wecom-rec{padding:10px 12px;overflow:auto;min-height:0;flex:1}
+.wecom-rec-bar{display:flex;align-items:flex-end;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.wecom-rec-search{display:flex;flex-direction:column;gap:4px;min-width:140px;flex:1 1 160px;font-size:11.5px;font-weight:600;color:#8b94a7}
+.wecom-rec-search input{width:100%;max-width:100%;box-sizing:border-box;height:34px;border:1px solid #e6ebf4;border-radius:10px;padding:0 12px;font:inherit;font-size:13px;font-weight:500;color:#1d2a44;background:#fbfcfe;outline:none}
+.wecom-rec-search input:focus{border-color:#9bb6e8;background:#fff;box-shadow:0 0 0 3px rgba(36,80,164,.12)}
+.wecom-rec-meta{font-size:12px;color:#8a93a6;margin-bottom:10px}
+.wecom-rec-list{display:flex;flex-direction:column;gap:8px}
+.wecom-rec-card{border:1px solid #e6ebf4;border-radius:12px;background:#fbfcfe;padding:10px 12px}
+.wecom-rec-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
+.wecom-rec-id{font-weight:700;font-size:14px;color:#1d2a44}
+.wecom-rec-st{font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px}
+.wecom-rec-st.accepted{background:#e7f8ee;color:#1a7f46}
+.wecom-rec-st.rejected{background:#fdecec;color:#b42318}
+.wecom-rec-st.hold{background:#fff6e5;color:#b54708}
+.wecom-rec-st.pending{background:#eaf1ff;color:#2450a4}
+.wecom-rec-st.unclear{background:#f3f4f6;color:#5b6577}
+.wecom-rec-row{font-size:12.5px;color:#3c4658;line-height:1.55}
+.wecom-rec-ev{font-size:12px;color:#8a93a6;margin-top:4px}
+.wecom-rec-act{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.wecom-rec-btns{display:flex;gap:6px;flex-wrap:wrap}
+.wecom-rec-card{cursor:pointer}
+.wecom-rec-card.open{border-color:#8bb4ff;background:#f5f8ff}
+.wecom-rec-card.hit{border-color:#3b82f6;box-shadow:0 0 0 2px rgba(59,130,246,.18);background:#f3f7ff}
+.wecom-rec-hint{font-size:11px;color:#9aa3b5;margin-top:6px}
+.wecom-rec-thread{display:none;margin-top:8px;padding-top:8px;border-top:1px dashed #e6ebf4}
+.wecom-rec-card.open .wecom-rec-thread{display:block}
+.wecom-rec-th{font-size:12px;color:#3c4658;line-height:1.45;margin:0 0 6px}
+.wecom-rec-th-meta{display:block;font-size:11px;color:#8a93a6;margin-bottom:2px}
+.wecom-rec-th-reply{background:#eef6ff;border-radius:8px;padding:6px 8px}
+.wecom-rec-prog{padding:12px 8px 10px;max-width:none}
+#wecomRecProg[hidden]{display:none !important}
+.wecom-rec-prog-tip{font-size:13px;color:#3c4658;margin-bottom:8px}
+.wecom-rec-prog-num{font-size:14px;font-weight:700;color:#1d2a44;margin-bottom:8px}
+.wecom-rec-prog-track{height:10px;border-radius:999px;background:#e8edf5;overflow:hidden}
+.wecom-rec-prog-fill{height:100%;width:0;border-radius:999px;background:#3b82f6;transition:width .25s ease}
+.wecom-rec-prog-sub{font-size:12px;color:#8a93a6;margin-top:8px}
+
 /* ===== 响应式 ===== */
 @media (max-width:860px){
   .admin-body{flex-direction:column;overflow:hidden}

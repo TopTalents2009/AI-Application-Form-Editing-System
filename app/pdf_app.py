@@ -19,6 +19,10 @@ SCAN_OCR_PAGE_CONCURRENCY = 2
 SCAN_OCR_DPI = 132
 MAX_SCAN_PDF_PAGES = 120
 MIN_CJK = 800
+# 意见 PDF 通常只有一两页，不能套申报书 MIN_CJK=800；有可复制文字就走文本层。
+OPINION_TEXT_LAYER_CJK = 8
+OPINION_TEXT_LAYER_ALNUM = 50
+OPINION_OCR_MIN_CJK = 40
 
 PYENV = dict(os.environ, PYTHONIOENCODING="utf-8")
 ROOT = Path(__file__).resolve().parent.parent
@@ -133,6 +137,23 @@ def is_scanned_pdf(path: Path) -> bool:
 def pdf_kind(path: Path) -> str:
     """返回 'digital' 或 'scanned'。"""
     return "scanned" if is_scanned_pdf(path) else "digital"
+
+
+def pdf_text_layer_usable(
+    path: Path,
+    *,
+    min_cjk: int = OPINION_TEXT_LAYER_CJK,
+    min_alnum: int = OPINION_TEXT_LAYER_ALNUM,
+) -> tuple[bool, str]:
+    """意见 PDF：文本层有足够汉字或字母数字则可用，不必套申报书 800 字门槛。"""
+    full, cjk_all, scan_pages, _n = _pdf_text_stats(path)
+    alnum = len(re.findall(r"[A-Za-z0-9]", full or ""))
+    stripped = (full or "").strip()
+    if cjk_all >= min_cjk or alnum >= min_alnum:
+        return True, full
+    if scan_pages == 0 and len(stripped) >= 10:
+        return True, full
+    return False, full
 
 
 def require_digital_pdf(path: Path) -> str:
@@ -416,9 +437,12 @@ async def _ocr_pages_gemini(
     page_filter: set[int] | None = None,
     log_fn=None,
     should_continue=None,
+    *,
+    prompt: str | None = None,
 ) -> dict[int, str]:
     """逐页 Gemini OCR，返回 {页码: 文本}。"""
     from .opinion_extract import APP_PDF_OCR_PROMPT, ocr_image_bytes
+    used_prompt = prompt or APP_PDF_OCR_PROMPT
 
     alive = should_continue or (lambda: True)
     targets = [
@@ -441,7 +465,7 @@ async def _ocr_pages_gemini(
                 raise asyncio.CancelledError()
             text = await ocr_image_bytes(
                 data, mime, src.name + " 第" + str(pg) + "页",
-                prompt=APP_PDF_OCR_PROMPT,
+                prompt=used_prompt,
             )
             if not alive():
                 raise asyncio.CancelledError()
@@ -478,6 +502,7 @@ async def _run_scanned_ocr(
     *,
     gemini_fallback: bool = True,
     force_gemini: bool = False,
+    page_prompt: str | None = None,
 ) -> dict:
     """扫描 PDF 混合 OCR，返回页文本与元数据（不写 Word）。"""
     import asyncio as _asyncio
@@ -494,7 +519,9 @@ async def _run_scanned_ocr(
     if force_gemini or not is_available():
         if log_fn and not force_gemini:
             log_fn("docreconstruct 不可用，回退 Gemini OCR：" + availability_status())
-        page_texts = await _ocr_pages_gemini(src, pages, log_fn=log_fn, should_continue=should_continue)
+        page_texts = await _ocr_pages_gemini(
+            src, pages, log_fn=log_fn, should_continue=should_continue, prompt=page_prompt,
+        )
         return {
             "page_texts": page_texts,
             "pages": pages,
@@ -545,6 +572,7 @@ async def _run_scanned_ocr(
             log_fn("docreconstruct 未产出有效页文本，回退全量 Gemini OCR")
         return await _run_scanned_ocr(
             src, log_fn=log_fn, should_continue=should_continue, force_gemini=True,
+            page_prompt=page_prompt,
         )
 
     if need_gemini:
@@ -552,6 +580,7 @@ async def _run_scanned_ocr(
             log_fn("Gemini 补扫页码：" + ", ".join(str(x) for x in sorted(need_gemini)))
         gemini_texts = await _ocr_pages_gemini(
             src, pages, page_filter=need_gemini, log_fn=log_fn, should_continue=should_continue,
+            prompt=page_prompt,
         )
         for pg, text in gemini_texts.items():
             page_texts[pg] = prefer_page_text(page_texts.get(pg, ""), text)
@@ -569,11 +598,15 @@ async def _run_scanned_ocr(
     }
 
 
-def _finalize_scanned_ocr_text(ocr: dict) -> str:
+def _finalize_scanned_ocr_text(
+    ocr: dict,
+    min_cjk: int = 200,
+    short_msg: str | None = None,
+) -> str:
     full = _build_paged_text_from_map(ocr["page_texts"], ocr["total"])
     full = _deocr_work_text(full)
-    if _cjk_count(full) < 200:
-        raise ValueError("扫描 PDF 识别结果过短，可能不是申报书或图片不清晰")
+    if _cjk_count(full) < min_cjk:
+        raise ValueError(short_msg or "扫描 PDF 识别结果过短，可能不是申报书或图片不清晰")
     return full
 
 
@@ -582,20 +615,27 @@ async def ocr_scanned_pdf_to_text(
     dst_txt: Path,
     log_fn=None,
     should_continue=None,
+    *,
+    page_prompt: str | None = None,
+    min_cjk: int = 200,
+    short_msg: str | None = None,
 ) -> str:
     """扫描 PDF：OCR 识别为纯文本，不生成 Word 工作稿。"""
     src, dst_txt = Path(src), Path(dst_txt)
     dst_txt.parent.mkdir(parents=True, exist_ok=True)
-    ocr = await _run_scanned_ocr(src, log_fn=log_fn, should_continue=should_continue)
+    ocr = await _run_scanned_ocr(
+        src, log_fn=log_fn, should_continue=should_continue, page_prompt=page_prompt,
+    )
     try:
-        full = _finalize_scanned_ocr_text(ocr)
+        full = _finalize_scanned_ocr_text(ocr, min_cjk=min_cjk, short_msg=short_msg)
     except ValueError:
         if log_fn:
             log_fn("混合 OCR 结果过短，回退全量 Gemini OCR")
         ocr = await _run_scanned_ocr(
             src, log_fn=log_fn, should_continue=should_continue, force_gemini=True,
+            page_prompt=page_prompt,
         )
-        full = _finalize_scanned_ocr_text(ocr)
+        full = _finalize_scanned_ocr_text(ocr, min_cjk=min_cjk, short_msg=short_msg)
     dst_txt.write_text(full, encoding="utf-8")
     dr_result = ocr.get("dr_result")
     cfg = ocr.get("cfg") or scan_pdf_settings()
@@ -617,6 +657,33 @@ async def ocr_scanned_pdf_to_text(
         report["workDir"] = str(dr_result.work_dir)
     _write_ocr_report(dst_txt, report)
     return str(ocr.get("engine") or "ocr-text")
+
+
+async def extract_opinion_pdf_to_text(
+    src: Path,
+    dst: Path,
+    log_fn=None,
+    should_continue=None,
+) -> str:
+    """修改意见 PDF：有文本层则抽文本层，抽不出再用 OCR（与申报书同一套引擎）。"""
+    src, dst = Path(src), Path(dst)
+    sniff_pdf(src.read_bytes(), src.name)
+    usable, full = pdf_text_layer_usable(src)
+    if usable:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(full, encoding="utf-8")
+        if log_fn:
+            log_fn("意见 PDF 已抽文本层 " + src.name)
+        return "text-layer"
+    if log_fn:
+        log_fn("意见 PDF 无可用文本层，开始 OCR " + src.name)
+    from .opinion_extract import OCR_PROMPT
+    return await ocr_scanned_pdf_to_text(
+        src, dst, log_fn=log_fn, should_continue=should_continue,
+        page_prompt=OCR_PROMPT,
+        min_cjk=OPINION_OCR_MIN_CJK,
+        short_msg="扫描 PDF 识别结果过短，图片可能不清晰",
+    )
 
 
 async def ocr_scanned_pdf_to_docx(

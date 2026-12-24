@@ -323,6 +323,283 @@ def _pdf_comments(path: Path) -> list[dict]:
     return items
 
 
+_RED_EXACT = {
+    "FF0000", "FF00", "C00000", "E00000", "FF3333", "F00000", "FF0101", "FF0001",
+}
+_RED_CUE = re.compile(
+    r"合适吗|怎么会|不妥当|叙述混乱|不通顺|对口吗|语病|请将|改为|修改|"
+    r"参考.{0,8}表述|参考一下|这样表述|表述参考|建议|缺少|不符|疑问|翻译|"
+    r"不能用|不能强调|整段|不合适|有问题|空档|是啥|什么\？|啥\？"
+)
+_RED_Q = re.compile(r"[？?！!]")
+_RED_DUTY = re.compile(r"^[①②③④⑤⑥⑦⑧⑨⑩]?(职务职责|贡献)[：:]")
+
+
+def _color_val(run) -> str:
+    rpr = run.find(W + "rPr")
+    if rpr is None:
+        return ""
+    c = rpr.find(W + "color")
+    if c is None:
+        return ""
+    return (c.get(W + "val") or c.get("val") or "").upper().strip()
+
+
+def _is_red_run(run) -> bool:
+    val = _color_val(run)
+    if not val or val in ("AUTO", "000000", "000"):
+        return False
+    if val in _RED_EXACT:
+        return True
+    if len(val) == 6 and all(ch in "0123456789ABCDEF" for ch in val):
+        rr, gg, bb = int(val[0:2], 16), int(val[2:4], 16), int(val[4:6], 16)
+        return rr >= 0xC0 and gg <= 0x48 and bb <= 0x48
+    return False
+
+
+def _run_text(run) -> str:
+    parts = []
+    for node in run.iter():
+        name = _local(node.tag)
+        if name == "t":
+            parts.append(node.text or "")
+        elif name in ("br", "cr"):
+            parts.append("\n")
+        elif name == "tab":
+            parts.append("\t")
+    return "".join(parts)
+
+
+def _parent_map(root) -> dict:
+    return {c: p for p in root.iter() for c in list(p)}
+
+
+def _cell_of(el, parents: dict):
+    cur = el
+    while cur in parents:
+        cur = parents[cur]
+        if _local(cur.tag) == "tc":
+            return cur
+    return None
+
+
+def _trim_anchor(s: str) -> str:
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    if len(s) <= 160:
+        return s
+    s = s[-160:]
+    i = s.find(" ")
+    if 0 < i < 40:
+        s = s[i + 1:]
+    return s.strip()
+
+
+def classify_red_span(text: str) -> str:
+    """opinion=夹注/改写/用词补丁；highlight=整段涂红的原文；skip=单词涂红。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return "skip"
+    compact = re.sub(r"\s+", "", raw)
+    inner = compact.strip("（）()")
+    wrapped = (
+        (raw.startswith("（") or raw.startswith("("))
+        and (raw.endswith("）") or raw.endswith(")"))
+    )
+    if _RED_CUE.search(raw) or _RED_Q.search(raw):
+        return "opinion"
+    if wrapped and inner:
+        return "opinion"
+    if _RED_DUTY.match(compact):
+        return "highlight"
+    if len(inner) >= 80 and not wrapped:
+        return "highlight"
+    if len(inner) <= 8 and not wrapped:
+        return "skip"
+    if len(inner) >= 24:
+        return "highlight"
+    return "skip"
+
+
+def _load_document_xml(path: Path):
+    path = Path(path)
+    try:
+        with zipfile.ZipFile(path) as z:
+            if "word/document.xml" not in z.namelist():
+                return None
+            return ET.fromstring(z.read("word/document.xml"))
+    except Exception:
+        return None
+
+
+def _iter_red_spans(root) -> list[dict]:
+    parents = _parent_map(root)
+    cell_black: dict[int, str] = {}
+    last_black = ""
+    out: list[dict] = []
+    for p in root.iter(W + "p"):
+        runs = [r for r in p.iter(W + "r") if _run_text(r)]
+        if not runs:
+            continue
+        tc = _cell_of(p, parents)
+        key = id(tc) if tc is not None else id(p)
+        groups: list[tuple[bool, list]] = []
+        for r in runs:
+            red = _is_red_run(r)
+            if groups and groups[-1][0] == red:
+                groups[-1][1].append(r)
+            else:
+                groups.append((red, [r]))
+        para_black = ""
+        for red, rs in groups:
+            chunk = "".join(_run_text(r) for r in rs)
+            if not red:
+                para_black += chunk
+                cell_black[key] = (cell_black.get(key) or "") + chunk
+                last_black = cell_black[key]
+                continue
+            kind = classify_red_span(chunk)
+            if para_black.strip():
+                anchor = para_black
+            else:
+                anchor = cell_black.get(key) or last_black
+            rec = {
+                "text": chunk.strip(),
+                "anchor": _trim_anchor(anchor),
+                "kind": kind,
+                "runs": rs,
+            }
+            out.append(rec)
+            if kind == "highlight":
+                cell_black[key] = (cell_black.get(key) or "") + chunk
+                last_black = cell_black[key]
+                para_black += chunk
+    return out
+
+
+def extract_red_comment_items(path: Path) -> list[dict]:
+    """从正文 FF0000 连续 run 抽出夹注/改写（不抽整段涂红的原文）。"""
+    root = _load_document_xml(path)
+    if root is None:
+        return []
+    items = []
+    for i, span in enumerate(_iter_red_spans(root), 1):
+        if span.get("kind") != "opinion":
+            continue
+        body = str(span.get("text") or "").strip()
+        if not body:
+            continue
+        items.append({
+            "id": "red-" + str(i),
+            "author": "",
+            "text": body,
+            "anchor": str(span.get("anchor") or "").strip(),
+            "source": "red",
+        })
+    return items
+
+
+def maybe_rewrite_red_opinion_txt(src: Path, txt_path: Path) -> int:
+    """意见 Word 若是申报书正文嵌红字夹注，改写成 <<<标注>>> 条款。无红字则不动。"""
+    src = Path(src)
+    txt_path = Path(txt_path)
+    if src.suffix.lower() not in WORD_EXT:
+        return 0
+    if _word_comments(src):
+        return 0
+    items = extract_red_comment_items(src)
+    if len(items) < 2:
+        return 0
+    raw = ""
+    if txt_path.is_file():
+        try:
+            raw = txt_path.read_text(encoding="utf-8")
+        except Exception:
+            raw = ""
+    try:
+        from .matcher import is_app_content
+        app_like = is_app_content(raw)
+    except Exception:
+        app_like = False
+    if not app_like:
+        return 0
+    text = format_inline_opinions(items)
+    if not text:
+        return 0
+    txt_path.write_text(text, encoding="utf-8")
+    return len(items)
+
+
+def _write_document_xml(path: Path, root) -> None:
+    path = Path(path)
+    data = ET.tostring(root, encoding="utf-8")
+    if not data.startswith(b"<?xml"):
+        data = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + data
+    tmp = path.with_name(path.name + ".redstrip.tmp")
+    with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
+        for item in zin.infolist():
+            payload = data if item.filename == "word/document.xml" else zin.read(item.filename)
+            zout.writestr(item, payload)
+    tmp.replace(path)
+
+
+def word_text_skipping_red_opinions(path: Path) -> str:
+    """申报书纯文本：跳过夹注红字，保留整段涂红的原文。"""
+    root = _load_document_xml(path)
+    if root is None:
+        return ""
+    lines = []
+    for p in root.iter(W + "p"):
+        runs = [r for r in p.iter(W + "r") if _run_text(r)]
+        if not runs:
+            continue
+        groups: list[tuple[bool, list]] = []
+        for r in runs:
+            red = _is_red_run(r)
+            if groups and groups[-1][0] == red:
+                groups[-1][1].append(r)
+            else:
+                groups.append((red, [r]))
+        parts = []
+        for red, rs in groups:
+            chunk = "".join(_run_text(x) for x in rs)
+            if red and classify_red_span(chunk) == "opinion":
+                continue
+            parts.append(chunk)
+        t = "".join(parts).strip()
+        if t:
+            lines.append(t)
+    return "\n".join(lines)
+
+
+def strip_red_opinion_runs(path: Path) -> int:
+    """从工作稿去掉夹注红字，保留整段涂红的原文。失败返回 0。"""
+    path = Path(path)
+    root = _load_document_xml(path)
+    if root is None:
+        return 0
+    parents = _parent_map(root)
+    n = 0
+    for span in _iter_red_spans(root):
+        if span.get("kind") != "opinion":
+            continue
+        for r in span.get("runs") or []:
+            parent = parents.get(r)
+            if parent is None:
+                continue
+            try:
+                parent.remove(r)
+                n += 1
+            except (ValueError, TypeError):
+                continue
+    if n <= 0:
+        return 0
+    try:
+        _write_document_xml(path, root)
+    except Exception:
+        return 0
+    return n
+
+
 def extract_comment_items(path: Path) -> list[dict]:
     path = Path(path)
     ext = path.suffix.lower()
@@ -376,6 +653,8 @@ def format_inline_opinions(items: list[dict]) -> str:
 
 def extract_inline_opinion_text(path: Path) -> tuple[str, int]:
     items = extract_comment_items(path)
+    if not items:
+        items = extract_red_comment_items(path)
     text = format_inline_opinions(items)
     n = len(re.findall(r"^<<<标注\s+\d+>>>", text, re.M)) if text else 0
     return text, n

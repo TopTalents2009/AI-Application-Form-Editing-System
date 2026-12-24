@@ -378,7 +378,11 @@
       if (m.source_id && m.source_id !== "*") q.push("source_id=" + encodeURIComponent(m.source_id));
       if (q.length) src = "/api/wecom/local-image?" + q.join("&");
     }
-    if (typeof window.wecomThumbHtml === "function") return window.wecomThumbHtml(src, "预览", "", fb);
+    if (typeof window.wecomThumbHtml === "function") {
+      return window.wecomThumbHtml(src, "预览", "", fb, {
+        copies: m.copies, name: m.filename, messageId: m.message_id, sessionId: m.sessionId
+      });
+    }
     if (!src && !fb.length) return "";
     var extra = "";
     if (fb.length) extra += ' data-media="' + esc(fb.join("\n")) + '"';

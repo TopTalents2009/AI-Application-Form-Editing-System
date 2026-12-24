@@ -1,6 +1,7 @@
 """各群记录看板：只读企业微信解析服务。登录用户可用（主界面下滑可见）。"""
 import asyncio
 import json
+import logging
 import time
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, JSONResponse, StreamingResponse
@@ -9,6 +10,7 @@ from .. import wecom_client as W
 from ..party import sender_of
 
 router = APIRouter()
+_log = logging.getLogger("wecom.recommend")
 
 
 def _user(request: Request) -> dict:
@@ -746,7 +748,14 @@ async def api_file_any(body: dict, request: Request):
             status_code=202,
         )
     if got.get("kind") == "missing":
-        raise HTTPException(404, got.get("detail") or "各电脑均未缓存该文件")
+        return JSONResponse(
+            {
+                "detail": got.get("detail") or W.cache_miss_detail(),
+                "tried": got.get("tried") or [],
+                "kind": "missing",
+            },
+            status_code=404,
+        )
     name = str(got.get("filename") or ("wecom-" + str(got.get("message_id") or "file")))
     hit = str(got.get("hit_label") or "")
     headers = {
@@ -999,8 +1008,82 @@ async def api_local_image(
                 if hit is not None:
                     break
     if hit is None:
-        raise HTTPException(404, "本机没有这张图片")
+        raise HTTPException(404, "本机没有这张图片的缓存。请先在本机企业微信里打开过该图。")
     return hit
+
+
+@router.post("/api/wecom/preview-image")
+async def api_preview_image(body: dict, request: Request):
+    """聊天图片内联预览：本机没有时，按下载同一条路径向对方电脑取缓存并直接显示。"""
+    _user(request)
+    if not isinstance(body, dict):
+        body = {}
+    copies = body.get("copies") if isinstance(body.get("copies"), list) else []
+    name = str(body.get("name") or body.get("filename") or "").strip()
+    source_id = str(body.get("source_id") or "").strip()
+    session_id = str(body.get("session_id") or "").strip()
+    extra = body.get("message_ids") or ""
+    try:
+        message_id = int(body.get("message_id") or 0)
+    except (TypeError, ValueError):
+        message_id = 0
+    try:
+        wait_s = float(50 if body.get("wait_s") is None else body.get("wait_s"))
+    except (TypeError, ValueError):
+        wait_s = 50.0
+    wait_s = max(0.0, min(wait_s, 60.0))
+    from ..wecom_file_class import NON_IMAGE_EXTS, file_basename, image_media_type
+    from pathlib import Path
+
+    ext = Path(file_basename(name) or name).suffix.lower()
+    if ext in NON_IMAGE_EXTS:
+        raise HTTPException(400, "仅预览图片")
+
+    hit = _local_shot_response(name, source_id, message_id, extra)
+    if hit is None and session_id:
+        for mid in _parse_message_ids(message_id, extra) or [0]:
+            hint = _lookup_message_filename(source_id, session_id, mid)
+            if hint:
+                hit = _local_shot_response(hint, source_id, mid, extra)
+                if hit is not None:
+                    break
+    if hit is not None:
+        return hit
+
+    if copies:
+        try:
+            got = await W.fetch_attachment_any(copies, wait_s=wait_s)
+        except W.WecomError as e:
+            raise _http(e)
+        if got.get("kind") == "file":
+            raw = got.get("content") or b""
+            fname = str(got.get("filename") or name or ("wecom-" + str(got.get("message_id") or "img")))
+            img_type = image_media_type(fname, str(got.get("content_type") or ""), raw)
+            if raw and len(raw) >= 24 and img_type:
+                disp = file_basename(fname) or fname
+                headers = {
+                    "Cache-Control": "private, max-age=3600",
+                    "Content-Disposition": "inline; filename*=UTF-8''" + quote(disp),
+                }
+                hit_label = str(got.get("hit_label") or "")
+                if hit_label:
+                    headers["X-Wecom-Cache-From"] = quote(hit_label)
+                return Response(content=raw, media_type=img_type, headers=headers)
+        if got.get("kind") == "pending":
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "kind": "pending",
+                    "detail": got.get("detail") or "",
+                    "tried": got.get("tried") or [],
+                },
+                status_code=202,
+            )
+
+    raise HTTPException(
+        404,
+        "各电脑都没有这张图的缓存。请先在企业微信里打开过该图，再刷新。",
+    )
 
 
 async def _ai_read_work(body: dict, u: dict, progress=None) -> dict:
@@ -1406,7 +1489,7 @@ async def api_manual_create(body: dict, request: Request):
             if ext_of(oname) in ALLOWED_OPINION_EXT:
                 stored = oname
             else:
-                skipped.append({"filename": stored or oname, "detail": "意见类型不支持（Word / Excel / 图片 / 录音 / txt / md）"})
+                skipped.append({"filename": stored or oname, "detail": "意见类型不支持（Word / Excel / 图片 / PDF / 录音 / txt / md）"})
                 continue
         base, n = stored, 2
         while stored in used:
@@ -1457,4 +1540,152 @@ async def api_media(request: Request, url: str = Query("")):
         content=got.get("content") or b"",
         media_type=str(got.get("content_type") or "image/jpeg"),
         headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@router.post("/api/wecom/recommend-scan")
+async def api_recommend_scan(body: dict, request: Request):
+    """启动本会话扫描（后台任务）。默认扫新消息；full=true 重新全量扫。同群已在扫则直接跟进度。"""
+    _user(request)
+    body = body if isinstance(body, dict) else {}
+    sid = str(body.get("session_id") or body.get("sessionId") or "").strip()
+    if not sid:
+        raise HTTPException(400, "缺少 session_id")
+    full = bool(body.get("full") or body.get("rescan"))
+    posted = body.get("messages") if isinstance(body.get("messages"), list) else []
+    msgs = [m for m in posted if isinstance(m, dict)]
+    from ..wecom_recommend import (
+        bind_scan_job,
+        claim_scan_job,
+        get_scan_progress,
+        release_scan_job,
+        scan_messages,
+        set_scan_progress,
+    )
+    if not claim_scan_job(sid):
+        p = get_scan_progress(sid)
+        p["ok"] = True
+        p["accepted"] = False
+        p["busy"] = True
+        p["running"] = True
+        p["sessionId"] = sid
+        return p
+    set_scan_progress(
+        sid, running=True, done=False, phase="merging",
+        full=bool(full), batch=0, scanned=0, total=0,
+        offerCalls=0, stanceCalls=0, created=0, error="",
+    )
+
+    async def _run():
+        work = list(msgs)
+        try:
+            data = await W.list_merged_messages(sid, full=True, exclusive=True)
+            got = data.get("items") or []
+            if got:
+                work[:] = got
+        except W.WecomError as e:
+            if not work:
+                set_scan_progress(
+                    sid, running=False, done=True, phase="error",
+                    error=str(e.message or e)[:200],
+                )
+                return
+        try:
+            await scan_messages(sid, work, full=full)
+        except asyncio.CancelledError:
+            set_scan_progress(
+                sid, running=False, done=True, phase="cancelled",
+                error="扫描中断",
+            )
+            raise
+        except Exception as e:
+            set_scan_progress(
+                sid, running=False, done=True, phase="error",
+                error=str(e)[:200],
+            )
+            _log.exception("recommend-scan failed %s", sid)
+            return
+
+    try:
+        task = asyncio.create_task(_run(), name="recommend-scan:" + sid)
+    except Exception as e:
+        release_scan_job(sid)
+        set_scan_progress(
+            sid, running=False, done=True, phase="error",
+            error=str(e)[:200],
+        )
+        raise
+    bind_scan_job(sid, task)
+    p = get_scan_progress(sid)
+    p["ok"] = True
+    p["accepted"] = True
+    p["busy"] = False
+    p["running"] = True
+    p["sessionId"] = sid
+    p["full"] = bool(full)
+    return p
+
+
+@router.get("/api/wecom/recommend-scan/progress")
+async def api_recommend_scan_progress(request: Request, session_id: str = Query("")):
+    """本轮推荐扫描进度：本批条数 / 已扫条数 / 询问与态度次数。"""
+    _user(request)
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise HTTPException(400, "缺少 session_id")
+    from ..wecom_recommend import get_scan_progress
+    return get_scan_progress(sid)
+
+
+@router.get("/api/wecom/recommend")
+async def api_recommend_list(request: Request, session_id: str = Query("")):
+    _user(request)
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise HTTPException(400, "缺少 session_id")
+    from ..wecom_recommend_store import load_session, public_pack
+    return public_pack(load_session(sid))
+
+
+@router.post("/api/wecom/recommend/override")
+async def api_recommend_override(body: dict, request: Request):
+    _user(request)
+    body = body if isinstance(body, dict) else {}
+    sid = str(body.get("session_id") or body.get("sessionId") or "").strip()
+    cid = str(body.get("card_id") or body.get("cardId") or "").strip()
+    st = str(body.get("status") or "").strip()
+    note = str(body.get("note") or "").strip()
+    if not sid or not cid:
+        raise HTTPException(400, "缺少 session_id 或 card_id")
+    from ..wecom_recommend import ensure_scan_idle
+    from ..wecom_recommend_store import override_status
+    try:
+        ensure_scan_idle(sid)
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+    try:
+        return override_status(sid, cid, st, note=note)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/api/wecom/recommend/export")
+async def api_recommend_export(request: Request, session_id: str = Query("")):
+    _user(request)
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise HTTPException(400, "缺少 session_id")
+    from ..wecom_recommend_store import load_session, export_xlsx_bytes
+    try:
+        data = export_xlsx_bytes(load_session(sid))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    fname = quote("推荐人才.xlsx")
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": "attachment; filename*=UTF-8''" + fname,
+            "Cache-Control": "no-store",
+        },
     )

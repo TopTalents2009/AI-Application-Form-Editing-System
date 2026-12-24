@@ -336,11 +336,13 @@ def test_route_and_ui():
     assert "每页 10 条" in index
     assert ".id-trace-wrap" in css
     assert ".id-trace-id" in css
-    assert "wecom-board.js?v=py95" in index
-    assert "wecom-board.js?v=py95" in admin
+    assert "wecom-board.js?v=py99" in index
+    assert "wecom-board.js?v=py99" in admin
     assert "idTraceIsOpinion" in js
-    assert "Gemini" in js
-    assert "style.css?v=py135" in index
+    assert "正在用 Gemini 判断文件类型和修改意见" in js
+    assert "idTraceInflight" in js
+    assert "请再点开一次" in js
+    assert "style.css?v=py137" in index
     with _patch_users():
         c = TestClient(app, raise_server_exceptions=False)
         r = c.get("/api/wecom/id-trace", params={"q": "42413"})

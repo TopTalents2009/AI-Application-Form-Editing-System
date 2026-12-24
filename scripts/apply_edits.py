@@ -7,6 +7,7 @@ plan.json: {"edits":[{"find":"...","replace":"..."}, ...]}   replace 为空串�
 输出: stdout JSON {"results":[{"find","status"}...]}  与 edits 等长（空锚点 status=skip）。
 """
 import sys, json, re, shutil, os, zipfile, tempfile
+from difflib import SequenceMatcher
 from docx import Document
 from docx.oxml.ns import qn
 
@@ -659,6 +660,174 @@ def _copy_zip_part(src_zip, dst_zip, part):
     _rewrite_zip(dst_zip, mut)
 
 
+def _ws_key(s):
+    return re.sub(r"\s+", "", str(s or ""))
+
+
+def _nonempty_lines(s):
+    return [ln.strip() for ln in split_lines(s) if ln.strip()]
+
+
+def _map_find_replace_lines(find, replace):
+    fl, rl = _nonempty_lines(find), _nonempty_lines(replace)
+    mapping = {}
+    if fl and len(fl) == len(rl):
+        for a, b in zip(fl, rl):
+            mapping[a] = b
+        return mapping
+    sm = SequenceMatcher(a=fl, b=rl, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag in ("equal", "replace") and (i2 - i1) == (j2 - j1) and (i2 - i1) > 0:
+            for k in range(i2 - i1):
+                mapping[fl[i1 + k]] = rl[j1 + k]
+    return mapping
+
+
+def locate_find(texts, find):
+    find = str(find or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not find:
+        return None
+    idx = next((i for i, tx in enumerate(texts) if find in tx), -1)
+    if idx >= 0:
+        T = texts[idx]
+        p = T.find(find)
+        return {"idxs": [idx], "joined": T, "a": p, "b": p + len(find), "kind": "hit"}
+    rx = loose_regex(find)
+    idx = next((i for i, tx in enumerate(texts) if rx and rx.search(tx)), -1)
+    if idx >= 0:
+        T = texts[idx]
+        m = rx.search(T)
+        return {"idxs": [idx], "joined": T, "a": m.start(), "b": m.end(), "kind": "hit-loose"}
+    hit = search_span(texts, find, False)
+    if hit:
+        idxs, joined, a, b = hit
+        return {"idxs": list(idxs), "joined": joined, "a": a, "b": b, "kind": "hit-span"}
+    hit = search_span(texts, find, True)
+    if hit:
+        idxs, joined, a, b = hit
+        return {"idxs": list(idxs), "joined": joined, "a": a, "b": b, "kind": "hit-span-loose"}
+    return None
+
+
+def _related_overlap(e1, loc1, e2, loc2):
+    """同一栏重叠锚点：一方 find 含另一方，或首行相同（回国前职务中文/英文/综合）。"""
+    if not loc1 or not loc2:
+        return False
+    if not (set(loc1["idxs"]) & set(loc2["idxs"])):
+        return False
+    f1, f2 = _ws_key(e1.get("find")), _ws_key(e2.get("find"))
+    if not f1 or not f2:
+        return False
+    if f1 in f2 or f2 in f1:
+        return True
+    l1 = (_nonempty_lines(e1.get("find")) or [""])[0]
+    l2 = (_nonempty_lines(e2.get("find")) or [""])[0]
+    k = _ws_key(l1)
+    return bool(k and k == _ws_key(l2) and len(k) >= 6)
+
+
+def _cluster_overlap(edits, locs):
+    n = len(edits)
+    parent = list(range(n))
+
+    def findp(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        pa, pb = findp(a), findp(b)
+        if pa != pb:
+            parent[pb] = pa
+
+    for i in range(n):
+        if not locs[i]:
+            continue
+        for j in range(i + 1, n):
+            if not locs[j]:
+                continue
+            if _related_overlap(edits[i], locs[i], edits[j], locs[j]):
+                union(i, j)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(findp(i), []).append(i)
+    return list(groups.values())
+
+
+def _line_script(s):
+    if re.search(r"[\u4e00-\u9fff]", str(s or "")):
+        return "zh"
+    if re.search(r"[A-Za-z]{3,}", str(s or "")):
+        return "en"
+    return ""
+
+
+def _overlay_changes(edits, members):
+    """后条不得用英文覆盖已改好的中文格（或反过来）。"""
+    changes = {}
+    for m in members:
+        mp = _map_find_replace_lines(edits[m].get("find"), edits[m].get("replace"))
+        for a, b in mp.items():
+            if _ws_key(a) == _ws_key(b):
+                continue
+            key = _ws_key(a)
+            prev = changes.get(key)
+            if prev is not None:
+                sa, sb, sp = _line_script(a), _line_script(b), _line_script(prev)
+                if sa and sp == sa and sb != sa:
+                    continue
+            changes[key] = b
+    return changes
+
+
+def _apply_one_located(paras, texts, find, rep, loc):
+    kind = loc["kind"]
+    if kind == "hit":
+        idx = loc["idxs"][0]
+        T = texts[idx]
+        use = sanitize_replace(find, rep, texts, idx)
+        apply_single(paras, texts, idx, T, T.replace(find, use, 1))
+        return "hit"
+    if kind == "hit-loose":
+        idx = loc["idxs"][0]
+        T = texts[idx]
+        rx = loose_regex(find)
+        m = rx.search(T) if rx else None
+        if not m:
+            return "miss"
+        use = sanitize_replace(find, rep, texts, idx)
+        apply_single(paras, texts, idx, T, T[: m.start()] + use + T[m.end() :])
+        return "hit-loose"
+    apply_span(paras, texts, loc["idxs"], loc["a"], loc["b"], rep)
+    return kind
+
+
+def apply_overlap_cluster(paras, texts, edits, members, locs):
+    union_idxs = sorted({i for m in members for i in locs[m]["idxs"]})
+    changes = _overlay_changes(edits, members)
+    if not changes:
+        return False
+    origs = {oi: texts[oi] for oi in union_idxs}
+    changed = False
+    for oi in union_idxs:
+        orig = origs[oi]
+        key = _ws_key(orig)
+        if key in changes:
+            rewrite(paras[oi], changes[key])
+            texts[oi] = changes[key]
+            changed = True
+            continue
+        lines = split_lines(orig)
+        out = [changes.get(_ws_key(ln), ln) for ln in lines]
+        new_T = "\n".join(out)
+        if new_T != orig:
+            rewrite(paras[oi], new_T)
+            texts[oi] = new_T
+            changed = True
+    return changed
+
+
 def apply_file(src, out, backup, edits):
     """按 edits 改 src.docx/.docm，写出 out，并复制 backup。返回与 edits 等长的 results。"""
     src, out, backup = str(src), str(out), str(backup)
@@ -678,44 +847,56 @@ def apply_file(src, out, backup, edits):
         paras = list(doc.element.body.iter(qn('w:p')))
         texts = [para_text(p) for p in paras]
         snap = snapshot_boxes(paras, texts)
-        results = []
-        for e in edits or []:
+        edits = list(edits or [])
+        n = len(edits)
+        finds = []
+        reps = []
+        locs = []
+        results = [None] * n
+        for i, e in enumerate(edits):
             find = str(e.get('find', '')).replace('\r\n', '\n').replace('\r', '\n').strip()
             rep = str(e.get('replace', '')).replace('\r\n', '\n').replace('\r', '\n')
+            finds.append(find)
+            reps.append(rep)
             if not find:
-                results.append({'find': '', 'status': 'skip'})
+                results[i] = {'find': '', 'status': 'skip'}
+                locs.append(None)
                 continue
-            status = 'miss'
-            idx = next((i for i, tx in enumerate(texts) if find in tx), -1)
-            if idx >= 0:
-                T = texts[idx]
-                use = sanitize_replace(find, rep, texts, idx)
-                new_T = T.replace(find, use, 1)
-                apply_single(paras, texts, idx, T, new_T)
-                status = 'hit'
+            loc = locate_find(texts, find)
+            locs.append(loc)
+            if not loc:
+                results[i] = {'find': find[:100], 'status': 'miss'}
+        for members in _cluster_overlap(edits, locs):
+            pending = [m for m in members if results[m] is None]
+            if not pending:
+                continue
+            if len(pending) == 1:
+                i = pending[0]
+                loc = locs[i]
+                if not loc:
+                    results[i] = {'find': finds[i][:100], 'status': 'miss'}
+                    continue
+                try:
+                    status = _apply_one_located(paras, texts, finds[i], reps[i], loc)
+                except Exception:
+                    status = 'miss'
+                results[i] = {'find': finds[i][:100], 'status': status}
+                continue
+            if all(locs[m] for m in pending) and apply_overlap_cluster(paras, texts, edits, pending, locs):
+                for m in pending:
+                    results[m] = {'find': finds[m][:100], 'status': locs[m]['kind']}
             else:
-                rx = loose_regex(find)
-                idx = next((i for i, tx in enumerate(texts) if rx and rx.search(tx)), -1)
-                if idx >= 0:
-                    T = texts[idx]
-                    m = rx.search(T)
-                    use = sanitize_replace(find, rep, texts, idx)
-                    new_T = T[:m.start()] + use + T[m.end():]
-                    apply_single(paras, texts, idx, T, new_T)
-                    status = 'hit-loose'
-                else:
-                    hit = search_span(texts, find, False)
-                    if hit:
-                        idxs, _joined, a, b = hit
-                        apply_span(paras, texts, idxs, a, b, rep)
-                        status = 'hit-span'
-                    else:
-                        hit = search_span(texts, find, True)
-                        if hit:
-                            idxs, _joined, a, b = hit
-                            apply_span(paras, texts, idxs, a, b, rep)
-                            status = 'hit-span-loose'
-            results.append({'find': find[:100], 'status': status})
+                for m in pending:
+                    loc = locs[m]
+                    if not loc:
+                        results[m] = {'find': finds[m][:100], 'status': 'miss'}
+                        continue
+                    try:
+                        status = _apply_one_located(paras, texts, finds[m], reps[m], loc)
+                    except Exception:
+                        status = 'miss'
+                    results[m] = {'find': finds[m][:100], 'status': status}
+        results = [r or {'find': '', 'status': 'miss'} for r in results]
         fit_overflow(paras, texts, snap)
         if ext == '.docm':
             tmp_saved = out + '.__saved.docx'

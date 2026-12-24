@@ -10,6 +10,7 @@ from tkinter import messagebox, ttk
 
 AGENT_PROCESS = "WeComSyncAgent.exe"
 UNINSTALLER_PROCESS = "WeComSyncUninstall.exe"
+AGENT_NAME_MARK = "wecomsyncagent"
 AUTOSTART_NAME = "WeComSyncAgent"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WORK_DIR_NAME = "WeComSyncAgent"
@@ -100,6 +101,32 @@ def self_paths() -> set:
     return out
 
 
+def _agent_image_name(image: str) -> bool:
+    name = os.path.basename(str(image or "")).strip().lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return AGENT_NAME_MARK in name
+
+
+def _agent_pids(skip: set) -> list:
+    try:
+        out = _run_hidden(["tasklist", "/FO", "CSV", "/NH"])
+    except OSError:
+        return []
+    pids = []
+    for line in (out.stdout or "").splitlines():
+        parts = [p.strip().strip('"') for p in line.split(",")]
+        if len(parts) < 2 or not _agent_image_name(parts[0]):
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        if pid not in skip:
+            pids.append(pid)
+    return pids
+
+
 def stop_agent_processes(root: str, skip_pids=None) -> list:
     logs = []
     skip = {int(p) for p in (skip_pids or []) if int(p) > 0}
@@ -112,12 +139,21 @@ def stop_agent_processes(root: str, skip_pids=None) -> list:
         if out.returncode == 0:
             logs.append("已结束助手进程 PID " + str(pid))
         skip.add(pid)
-    out = _run_hidden(["taskkill", "/F", "/IM", AGENT_PROCESS, "/T"])
-    text = (out.stdout or "") + (out.stderr or "")
-    if out.returncode == 0:
-        logs.append("已结束 " + AGENT_PROCESS)
-    elif "not found" in text.lower() or "没有运行" in text or "not running" in text.lower():
-        logs.append("助手当前没有在运行")
+    killed = 0
+    for pid in _agent_pids(skip):
+        out = _run_hidden(["taskkill", "/F", "/PID", str(pid), "/T"])
+        if out.returncode == 0:
+            killed += 1
+            skip.add(pid)
+    if killed:
+        logs.append("已结束 %s 个助手进程（含带版本号的文件）" % killed)
+    else:
+        out = _run_hidden(["taskkill", "/F", "/IM", AGENT_PROCESS, "/T"])
+        text = (out.stdout or "") + (out.stderr or "")
+        if out.returncode == 0:
+            logs.append("已结束 " + AGENT_PROCESS)
+        elif "not found" in text.lower() or "没有运行" in text or "not running" in text.lower():
+            logs.append("助手当前没有在运行")
     return logs
 
 

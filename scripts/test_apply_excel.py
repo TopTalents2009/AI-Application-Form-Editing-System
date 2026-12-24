@@ -128,10 +128,69 @@ def test_merged_slave_clear_does_not_crash():
     print("merged cell write ok")
 
 
+def test_pre_return_title_zh_en_both_land():
+    sheets = [{
+        "name": "s1",
+        "rows": [_row(
+            "回国(来华)前职务",
+            "功率芯片应用工程师",
+            "Power Die Applications Engineer",
+            "用人单位名称",
+        )],
+    }]
+    edits = [
+        {
+            "find": "回国(来华)前职务\n功率芯片应用工程师",
+            "replace": "回国(来华)前职务\n首席功率芯片应用工程师",
+        },
+        {
+            "find": "回国(来华)前职务\n功率芯片应用工程师\nPower Die Applications Engineer",
+            "replace": "回国(来华)前职务\n功率芯片应用工程师\nChief Power Die Applications Engineer",
+        },
+        {
+            "find": "回国(来华)前职务\n功率芯片应用工程师\nPower Die Applications Engineer",
+            "replace": "回国(来华)前职务\n首席功率芯片应用工程师\nPower Die Applications Engineer",
+        },
+    ]
+    res = apply_edits_to_sheets(sheets, edits)
+    assert all(str(r.get("status") or "").startswith("hit") for r in res), res
+    cells = sheets[0]["rows"][0]["cells"]
+    assert cells[1]["text"] == "首席功率芯片应用工程师", cells
+    assert cells[2]["text"] == "Chief Power Die Applications Engineer", cells
+    assert cells[3]["text"] == "用人单位名称", cells
+    print("excel overlap zh+en both land ok", [r["status"] for r in res])
+
+
+def test_23921_excel_keeps_zh_when_副高_paints_english():
+    sheets = [{
+        "name": "s1",
+        "rows": [_row("回国（来华）前职务", "高级专家", "Senior Specialist")],
+    }]
+    edits = [
+        {"find": "回国（来华）前职务\n高级专家", "replace": "回国（来华）前职务\n首席工程师"},
+        {
+            "find": "回国（来华）前职务\n高级专家\nSenior Specialist",
+            "replace": "回国（来华）前职务\n高级专家\nChief Engineer",
+        },
+        {
+            "find": "回国（来华）前职务\n高级专家\nSenior Specialist",
+            "replace": "回国（来华）前职务\nSenior Specialist\nSenior Specialist",
+        },
+    ]
+    res = apply_edits_to_sheets(sheets, edits)
+    assert all(str(r.get("status") or "").startswith("hit") for r in res), res
+    cells = sheets[0]["rows"][0]["cells"]
+    assert cells[1]["text"] == "首席工程师", cells
+    assert cells[2]["text"] == "Chief Engineer", cells
+    print("excel 23921 script-preserve ok")
+
+
 if __name__ == "__main__":
     test_tabbed_replace_splits_columns()
     test_hit_rows_integration()
     test_keyword_label_fills_empty_cell_below()
     test_keyword_write_uses_merged_value_cell()
     test_merged_slave_clear_does_not_crash()
+    test_pre_return_title_zh_en_both_land()
+    test_23921_excel_keeps_zh_when_副高_paints_english()
     print("ALL OK")

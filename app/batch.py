@@ -6,7 +6,7 @@ from .config import BATCHES_DIR, load_config, LLM_TIMEOUT_MATCH, atomic_replace,
 from .llm import chat, extract_json, now_str, created_key
 from . import matcher as M
 from .form_kind import classify as classify_form
-from .opinion_extract import ALLOWED_OPINION_EXT, AUDIO_EXT, ensure_txt as extract_to_txt
+from .opinion_extract import ALLOWED_OPINION_EXT, AUDIO_EXT, OPINION_EXT_HINT, ensure_txt as extract_to_txt
 from .pdf_app import (
     ALLOWED_APP_EXT, APP_EXT_HINT, ensure_app_docx, ocr_scanned_pdf_to_text,
     pdf_kind, sniff_pdf, work_docx_name,
@@ -14,6 +14,8 @@ from .pdf_app import (
 from .inline_opinions import (
     NO_OPINION_MSG, extract_inline_opinion_text, split_inline_units,
     extract_comment_items, merge_comment_items, format_inline_opinions,
+    extract_red_comment_items, maybe_rewrite_red_opinion_txt, strip_red_opinion_runs,
+    WORD_EXT as INLINE_WORD_EXT,
 )
 
 def _rid(): return "b" + format(int(time.time() * 1000), "x") + "-" + secrets.token_hex(3)
@@ -69,7 +71,7 @@ class BatchStore:
                 raise ValueError("申报书必须为 " + APP_EXT_HINT + ": " + str(a.get("name")))
         for o in ops:
             if _ext(_sanitize(o.get("name", ""))) not in ALLOWED_OPINION_EXT:
-                raise ValueError("意见类型不支持（Word / Excel / 图片 / 录音 / txt / md）: " + str(o.get("name")))
+                raise ValueError("意见类型不支持（" + OPINION_EXT_HINT + "）: " + str(o.get("name")))
         bid = _rid(); d = self.bdir(bid)
         (d / "input").mkdir(parents=True, exist_ok=True)
         app_names = []
@@ -83,7 +85,10 @@ class BatchStore:
         op_names = []
         for o in ops:
             n = _sanitize(o["name"])
-            (d / "input" / n).write_bytes(base64.b64decode(o.get("dataB64") or ""))
+            raw_op = base64.b64decode(o.get("dataB64") or "")
+            if _ext(n) == ".pdf":
+                sniff_pdf(raw_op, n)
+            (d / "input" / n).write_bytes(raw_op)
             op_names.append(n)
         model_id = body.get("model")
         eng = str(body.get("engine") or "")
@@ -135,7 +140,19 @@ class BatchStore:
                 try:
                     if _ext(n) in AUDIO_EXT:
                         self.log(b, "正在用 Gemini 转写录音 " + n + " …")
-                    await extract_to_txt(Path(b["dir"]) / "input" / n, out)
+                    elif _ext(n) == ".pdf":
+                        self.log(b, "正在提取意见 PDF " + n + " …")
+                    await extract_to_txt(
+                        Path(b["dir"]) / "input" / n, out,
+                        log_fn=lambda msg: self.log(b, msg),
+                    )
+                    n_red = maybe_rewrite_red_opinion_txt(Path(b["dir"]) / "input" / n, out)
+                    if n_red:
+                        self.log(
+                            b,
+                            "已从意见文件「" + n + "」正文红字抽出 " + str(n_red)
+                            + " 条修改意见（不按申报书全文切条）",
+                        )
                     op_texts[n] = out.read_text(encoding="utf-8")
                     if _ext(n) in AUDIO_EXT:
                         self.log(b, "录音已转写为修改意见 " + n)
@@ -182,7 +199,22 @@ class BatchStore:
                     (txt_dir / op_name).write_text(text, encoding="utf-8")
                     op_texts[op_name] = text
                     inline_ops[n] = (op_name, text, n_cmt)
-                    self.log(b, "申报书「" + n + "」标注栏 " + str(n_cmt) + " 条")
+                    used_red = (
+                        n_cmt
+                        and _ext(n) in INLINE_WORD_EXT
+                        and not extract_comment_items(src)
+                        and bool(extract_red_comment_items(src))
+                    )
+                    if used_red:
+                        from .inline_opinions import word_text_skipping_red_opinions
+                        cleaned = word_text_skipping_red_opinions(src)
+                        if cleaned:
+                            out_app = txt_dir / (Path(n).stem + ".txt")
+                            out_app.write_text(cleaned, encoding="utf-8")
+                            app_texts[n] = cleaned
+                        self.log(b, "申报书「" + n + "」正文红字 " + str(n_cmt) + " 条")
+                    else:
+                        self.log(b, "申报书「" + n + "」标注栏 " + str(n_cmt) + " 条")
                 if not inline_ops:
                     b["status"] = "failed"
                     b["error"] = NO_OPINION_MSG

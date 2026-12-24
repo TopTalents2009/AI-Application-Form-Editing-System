@@ -151,10 +151,12 @@ def test_static_ui():
     css = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
     admin = (ROOT / "static" / "admin.html").read_text(encoding="utf-8")
     admin_js = (ROOT / "static" / "admin-config.js").read_text(encoding="utf-8")
-    assert "app.js?v=py85" in index
+    assert "app.js?v=py88" in index
+    assert "/意见/.test(f.name)" not in js
+    assert "名称含“意见”" not in js
     assert "function slimPsNote" in js
     assert 'id="psUploadBtn">上传' in js
-    assert "style.css?v=py135" in index
+    assert "style.css?v=py137" in index
     assert "PS 修图工单" in js
     assert "function psTicketHtml" in js
     assert "function openPsUploadModal" in js

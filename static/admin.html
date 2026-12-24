@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>管理控制台 · 申报书智能修改系统</title>
-<link rel="stylesheet" href="/public/style.css?v=py135">
-<link rel="stylesheet" href="/public/admin.css?v=py3">
+<link rel="stylesheet" href="/public/style.css?v=py142">
+<link rel="stylesheet" href="/public/admin.css?v=py6">
 
 </head>
 <body>
@@ -72,6 +72,21 @@
         </div>
         <div class="acard">
           <h3>最近任务 <span style="font-size:12px;font-weight:500;color:var(--sub)">每页 20 条；点申报书名称打开任务，点其余位置查看产出</span></h3>
+          <div class="ingest-bar" id="taskFilterBar">
+            <label>编号 / 文件名 / 姓名 / 创建人<input type="search" id="taskQ" placeholder="例如 54460" maxlength="80" autocomplete="off"></label>
+            <label>状态<select id="taskSt">
+              <option value="">全部状态</option>
+              <option value="planned">待确认</option>
+              <option value="done">已完成</option>
+              <option value="failed">失败</option>
+              <option value="running">运行中</option>
+              <option value="pending">排队中</option>
+            </select></label>
+            <div class="ingest-bar-act">
+              <button type="button" class="mini primary" id="taskSearch">查询</button>
+              <button type="button" class="mini" id="taskSearchClear">清空</button>
+            </div>
+          </div>
           <div class="tbl-wrap">
             <table class="tbl tbl-tasks">
               <colgroup>
@@ -248,6 +263,7 @@
                   <button type="button" class="mini" id="wecomSplitBtn">拆解任务</button>
                   <button type="button" class="mini" id="wecomIntentPageBtn">分析意图</button>
                   <button type="button" class="mini" id="wecomFileBtn">文件汇总</button>
+                  <button type="button" class="mini" id="wecomRecBtn">推荐人才</button>
                   <button type="button" class="mini" id="wecomReload">刷新</button>
                 </div>
               </div>
@@ -259,6 +275,7 @@
                 <div class="wecom-rail-tabs">
                   <button type="button" class="wecom-rail-tab on" id="wecomRailTabAi" data-rail="ai">AI 解读</button>
                   <button type="button" class="wecom-rail-tab" id="wecomRailTabFiles" data-rail="files">文件汇总</button>
+                  <button type="button" class="wecom-rail-tab" id="wecomRailTabRec" data-rail="rec">推荐人才</button>
                 </div>
                 <button type="button" class="ghost mini" id="wecomRailClose" title="收起">收起</button>
               </div>
@@ -280,6 +297,11 @@
               <div class="wecom-rail-pane" id="wecomRailFiles" hidden>
                 <div id="wecomFileBox" class="wecom-files wecom-files-page">
                   <div class="wecom-empty">请先在左侧选择会话，然后点「文件汇总」。</div>
+                </div>
+              </div>
+              <div class="wecom-rail-pane" id="wecomRailRec" hidden>
+                <div id="wecomRecBox" class="wecom-rec wecom-files-page">
+                  <div class="wecom-empty">请先在左侧选择会话，然后点「推荐人才」。</div>
                 </div>
               </div>
             </aside>
@@ -760,10 +782,10 @@
   </div>
 
 <script src="/public/session.js?v=py54"></script>
-<script src="/public/wecom-board.js?v=py95"></script>
+<script src="/public/wecom-board.js?v=py115"></script>
 <script src="/public/admin-agent-review.js?v=py10"></script>
 <script src="/public/admin-ingest.js?v=py3"></script>
-<script src="/public/admin-overview.js?v=py2"></script>
+<script src="/public/admin-overview.js?v=py3"></script>
 <script src="/public/admin-users.js?v=py2"></script>
 <script src="/public/admin-openapi.js?v=py2"></script>
 <script src="/public/admin-system.js?v=py1"></script>
@@ -908,6 +930,7 @@
     if (window.refreshApiReqBadge) window.refreshApiReqBadge();
   }
   function arWecomBusy() {
+    if (window.wecomLocateBusy && window.wecomLocateBusy()) return true;
     var box = document.getElementById('wecomPreview');
     if (box && !box.hidden) return true;
     var loc = document.getElementById('wecomLocate');

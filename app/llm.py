@@ -35,16 +35,19 @@ def _as_text(piece) -> str:
     return str(piece)
 
 def _choice_text(obj: dict) -> str:
+    """只取正文 content。空 content / reasoning / obfuscation 只用来保活连接，不拼进结果。"""
     ch = ((obj.get("choices") or [{}])[0]) if isinstance(obj, dict) else {}
     delta = ch.get("delta") or {}
     msg = ch.get("message") or {}
-    return (
-        _as_text(delta.get("content"))
-        or _as_text(msg.get("content"))
-        or _as_text(delta.get("reasoning_content"))
-        or _as_text(msg.get("reasoning_content"))
-        or ""
-    )
+    return _as_text(delta.get("content")) or _as_text(msg.get("content")) or ""
+
+
+def _stream_options(obfuscation: bool) -> dict:
+    opts = {"include_usage": True}
+    if obfuscation:
+        # OpenAI 思考期填充；12ai 若支持会在首字前持续推字节，代理不会当空闲掐流
+        opts["include_obfuscation"] = True
+    return opts
 
 
 def _data_url(url: str) -> tuple[str, str]:
@@ -151,7 +154,10 @@ async def _read_sse(resp: httpx.Response) -> tuple[str, dict]:
             line = line.strip()
             if not line or line.startswith(":"):
                 continue
-            if not line.lower().startswith("data:"):
+            low = line.lower()
+            if low.startswith("event:") and "ping" in low:
+                continue
+            if not low.startswith("data:"):
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
@@ -187,22 +193,81 @@ async def _read_sse(resp: httpx.Response) -> tuple[str, dict]:
     return "".join(parts), usage
 
 def _is_connect_err(e: Exception) -> bool:
+    if isinstance(e, httpx.ReadError):
+        return False
     if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
         return True
     if isinstance(e, httpx.ProxyError):
         return True
     m = str(e or "")
+    if re.search(r"ReadError|读流中断", m, re.I):
+        return False
     return "无法连接" in m or "ConnectError" in m or "ConnectTimeout" in m or "ProxyError" in m
 
 
-def _explain(e: Exception, url: str, timeout_s: float) -> LlmError:
+def _is_read_err(e: Exception) -> bool:
+    """流已建立后被掐断：ReadError / 对端断开。不是连不上主机。"""
+    if isinstance(e, httpx.ReadError):
+        return True
+    if isinstance(e, httpx.RemoteProtocolError):
+        return True
+    m = str(e or "")
+    return bool(re.search(
+        r"ReadError|RemoteProtocolError|读流中断|incomplete chunked|peer closed|Server disconnected",
+        m,
+        re.I,
+    ))
+
+
+def _is_timeout_err(e: Exception) -> bool:
+    return isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException))
+
+
+def _notify_retry(on_retry, e, url, timeout_s, elapsed_s, attempt, n_try, wait_s):
+    if not on_retry:
+        return
+    try:
+        reason = str(_explain(e, url, timeout_s, elapsed_s=elapsed_s, attempts=1))[:160]
+        on_retry("第 %d/%d 次失败：%s，%ds 后重试第 %d 次" % (
+            int(attempt), int(n_try), reason, int(wait_s), int(attempt) + 1,
+        ))
+    except Exception:
+        pass
+
+
+def _cost_suffix(elapsed_s=None, attempts: int = 0, timeout_s=None, connect_s=None) -> str:
+    bits = []
+    if elapsed_s is not None:
+        bits.append("实际 %.0fs" % max(0.0, float(elapsed_s)))
+    if connect_s:
+        bits.append("连接限额 %ds" % int(connect_s))
+    elif timeout_s:
+        bits.append("限额 %ds" % int(timeout_s))
+    if attempts and attempts > 1:
+        bits.append("共试 %d 次" % int(attempts))
+    return "（" + "，".join(bits) + "）" if bits else ""
+
+
+def _explain(e: Exception, url: str, timeout_s: float, *, elapsed_s=None, attempts: int = 0) -> LlmError:
     host = urlparse(url).hostname or ""
     where = host or "模型服务"
-    if isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)):
-        return LlmError(f"LLM 调用超时（{int(timeout_s)}s，{where}）")
-    if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError)):
+    tries = attempts if attempts > 0 else 1
+    if isinstance(e, httpx.ConnectTimeout):
+        return LlmError(
+            f"无法连接 {where}：连接超时"
+            + _cost_suffix(elapsed_s, tries, connect_s=LLM_CONNECT_TIMEOUT)
+        )
+    if _is_timeout_err(e):
+        return LlmError(
+            f"LLM 调用超时，{where}"
+            + _cost_suffix(elapsed_s, tries, timeout_s=timeout_s)
+        )
+    if _is_read_err(e):
         inner = (str(e) or "").strip() or type(e).__name__
-        return LlmError(f"无法连接 {where}：{inner}")
+        return LlmError(f"{where} 读流中断：{inner}" + _cost_suffix(elapsed_s, tries))
+    if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+        inner = (str(e) or "").strip() or type(e).__name__
+        return LlmError(f"无法连接 {where}：{inner}" + _cost_suffix(elapsed_s, tries, connect_s=LLM_CONNECT_TIMEOUT))
     msg = (str(e) or "").strip() or type(e).__name__
     low = msg.lower()
     if "accountoverdue" in low or "overdue balance" in low:
@@ -218,10 +283,12 @@ def _explain(e: Exception, url: str, timeout_s: float) -> LlmError:
         return LlmError("API 余额不足或配额用尽，请充值后重试")
     if msg.startswith("HTTP 502") or msg.startswith("HTTP 503") or msg.startswith("HTTP 504"):
         extra = msg.split(":", 1)[-1].strip()
-        return LlmError(f"{where} 返回 {msg[:8].strip()}" + ("（空响应）" if not extra else "：" + extra[:180]))
+        core = f"{where} 返回 {msg[:8].strip()}" + ("（空响应）" if not extra else "：" + extra[:180])
+        return LlmError(core + _cost_suffix(elapsed_s, tries))
     if isinstance(e, LlmError):
-        return e
-    return LlmError(type(e).__name__ + ": " + msg[:300])
+        extra = _cost_suffix(elapsed_s, tries)
+        return LlmError(str(e) + extra) if extra and extra[1:-1] not in str(e) else e
+    return LlmError(type(e).__name__ + ": " + msg[:300] + _cost_suffix(elapsed_s, tries))
 
 
 def _temp_of(prof) -> float:
@@ -248,7 +315,10 @@ async def _read_genai_sse(resp: httpx.Response) -> tuple[str, dict]:
             line = line.strip()
             if not line or line.startswith(":"):
                 continue
-            data = line[5:].strip() if line.lower().startswith("data:") else line
+            low = line.lower()
+            if low.startswith("event:") and "ping" in low:
+                continue
+            data = line[5:].strip() if low.startswith("data:") else line
             if data == "[DONE]":
                 return "".join(parts), usage
             try:
@@ -281,7 +351,7 @@ async def _read_genai_sse(resp: httpx.Response) -> tuple[str, dict]:
     return "".join(parts), usage
 
 
-async def chat(messages, *, json_mode: bool = False, timeout_s: float = LLM_TIMEOUT_DEFAULT, model=None, retries=None, apply_profile_timeout: bool = True, profile=None):
+async def chat(messages, *, json_mode: bool = False, timeout_s: float = LLM_TIMEOUT_DEFAULT, model=None, retries=None, apply_profile_timeout: bool = True, profile=None, on_retry=None):
     if isinstance(profile, dict) and profile.get("apiKey") and (profile.get("baseUrl") or profile.get("model") or profile.get("id")):
         prof = dict(profile)
         if not prof.get("model"):
@@ -294,11 +364,11 @@ async def chat(messages, *, json_mode: bool = False, timeout_s: float = LLM_TIME
     if apply_profile_timeout and prof.get("timeoutSec"):
         timeout_s = float(prof["timeoutSec"])
     if api_format_of(prof.get("apiFormat")) == "genai":
-        return await _chat_genai(prof, messages, json_mode=json_mode, timeout_s=timeout_s, retries=retries)
-    return await _chat_openai(prof, messages, json_mode=json_mode, timeout_s=timeout_s, retries=retries)
+        return await _chat_genai(prof, messages, json_mode=json_mode, timeout_s=timeout_s, retries=retries, on_retry=on_retry)
+    return await _chat_openai(prof, messages, json_mode=json_mode, timeout_s=timeout_s, retries=retries, on_retry=on_retry)
 
 
-async def _chat_openai(prof, messages, *, json_mode: bool, timeout_s: float, retries):
+async def _chat_openai(prof, messages, *, json_mode: bool, timeout_s: float, retries, on_retry=None):
     url = llm_chat_url(prof["baseUrl"])
     use_stream = bool(prof.get("stream")) if "stream" in prof else bool(LLM_STREAM)
     headers = {
@@ -310,10 +380,16 @@ async def _chat_openai(prof, messages, *, json_mode: bool, timeout_s: float, ret
     with_effort = bool(prof.get("reasoningEffort"))
     with_json = bool(json_mode)
     with_stream_opts = True
+    with_obfuscation = True
     with_search = bool(prof.get("enableSearch"))
     search_style = "google" if with_search else ""
-    with_thinking = "enableThinking" in (prof or {})
-    thinking_val = bool(prof.get("enableThinking")) if with_thinking else None
+    # 流式时打开 thinking，网关会推 thought/空 delta，思考期连接上持续有字节
+    if "enableThinking" in (prof or {}):
+        with_thinking = True
+        thinking_val = bool(prof.get("enableThinking"))
+    else:
+        with_thinking = bool(use_stream)
+        thinking_val = True if with_thinking else None
     trust = httpx_trust_env()
     timeout = httpx.Timeout(timeout_s, connect=LLM_CONNECT_TIMEOUT)
     n_try = int(retries) if retries is not None else LLM_RETRIES
@@ -322,10 +398,13 @@ async def _chat_openai(prof, messages, *, json_mode: bool, timeout_s: float, ret
     proxy = httpx_proxy()
     if proxy:
         n_try = max(n_try, 2)
-    for attempt in range(1, n_try + 1):
+    t0 = time.monotonic()
+    attempt = 0
+    while True:
+        attempt_t0 = time.monotonic()
         payload = {"model": prof["model"], "messages": messages, "temperature": _temp_of(prof), "stream": use_stream}
         if use_stream and with_stream_opts:
-            payload["stream_options"] = {"include_usage": True}
+            payload["stream_options"] = _stream_options(with_obfuscation)
         if with_effort and prof.get("reasoningEffort"):
             payload["reasoning_effort"] = prof["reasoningEffort"]
         if with_json:
@@ -373,6 +452,13 @@ async def _chat_openai(prof, messages, *, json_mode: bool, timeout_s: float, ret
             if with_json and m.startswith("HTTP 400") and re.search("json|response_format|schema", m, re.I):
                 with_json = False
                 continue
+            if (
+                use_stream and with_stream_opts and with_obfuscation
+                and m.startswith("HTTP 400")
+                and re.search("obfuscat|stream_options|unknown|unexpected|invalid", m, re.I)
+            ):
+                with_obfuscation = False
+                continue
             if use_stream and with_stream_opts and m.startswith("HTTP 400") and re.search("stream_options|include_usage", m, re.I):
                 with_stream_opts = False
                 continue
@@ -382,15 +468,21 @@ async def _chat_openai(prof, messages, *, json_mode: bool, timeout_s: float, ret
             if proxy and _is_connect_err(e):
                 proxy = None
                 continue
-            if isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)):
-                break
             if m.startswith("HTTP 4") and "HTTP 429" not in m:
                 break
-            await asyncio.sleep(5 * min(attempt, 2))
-    raise _explain(last_err or LlmError("LLM 调用失败"), url, timeout_s)
+            attempt += 1
+            if attempt >= n_try:
+                break
+            wait_s = 2 * min(attempt, 4) if (_is_read_err(e) or _is_timeout_err(e)) else 5 * min(attempt, 2)
+            _notify_retry(on_retry, e, url, timeout_s, time.monotonic() - attempt_t0, attempt, n_try, wait_s)
+            await asyncio.sleep(wait_s)
+    raise _explain(
+        last_err or LlmError("LLM 调用失败"), url, timeout_s,
+        elapsed_s=time.monotonic() - t0, attempts=attempt if attempt > 0 else 1,
+    )
 
 
-async def _chat_genai(prof, messages, *, json_mode: bool, timeout_s: float, retries):
+async def _chat_genai(prof, messages, *, json_mode: bool, timeout_s: float, retries, on_retry=None):
     use_stream = bool(prof.get("stream")) if "stream" in prof else bool(LLM_STREAM)
     url = llm_genai_url(prof.get("baseUrl") or "", prof.get("model") or prof.get("id") or "", stream=use_stream)
     key = str(prof.get("apiKey") or "")
@@ -403,6 +495,7 @@ async def _chat_genai(prof, messages, *, json_mode: bool, timeout_s: float, retr
     last_err = None
     with_effort = bool(prof.get("reasoningEffort"))
     with_json = bool(json_mode)
+    include_thoughts = True
     with_search = bool(prof.get("enableSearch"))
     search_style = "google" if with_search else ""
     trust = httpx_trust_env()
@@ -414,16 +507,22 @@ async def _chat_genai(prof, messages, *, json_mode: bool, timeout_s: float, retr
     if proxy:
         n_try = max(n_try, 2)
     body_base = _openai_to_genai_body(messages)
-    for attempt in range(1, n_try + 1):
+    t0 = time.monotonic()
+    attempt = 0
+    while True:
+        attempt_t0 = time.monotonic()
         url = llm_genai_url(prof.get("baseUrl") or "", prof.get("model") or prof.get("id") or "", stream=use_stream)
         payload = dict(body_base)
         gen_cfg = {"temperature": _temp_of(prof)}
         if with_json:
             gen_cfg["responseMimeType"] = "application/json"
         if with_effort and prof.get("reasoningEffort"):
-            gen_cfg["thinkingConfig"] = {
+            think = {
                 "thinkingLevel": str(prof.get("reasoningEffort") or "medium").lower(),
             }
+            if use_stream and include_thoughts:
+                think["includeThoughts"] = True
+            gen_cfg["thinkingConfig"] = think
         payload["generationConfig"] = gen_cfg
         if with_search and search_style == "google":
             payload["tools"] = [{"google_search": {}}]
@@ -459,6 +558,13 @@ async def _chat_genai(prof, messages, *, json_mode: bool, timeout_s: float, retr
                     continue
                 with_search = False
                 continue
+            if (
+                use_stream and include_thoughts and with_effort
+                and m.startswith("HTTP 400")
+                and re.search("includeThought|thoughts", m, re.I)
+            ):
+                include_thoughts = False
+                continue
             if with_effort and m.startswith("HTTP 400") and re.search("think|reason|effort|unknown|unexpected|invalid|未知", m, re.I):
                 with_effort = False
                 continue
@@ -471,12 +577,18 @@ async def _chat_genai(prof, messages, *, json_mode: bool, timeout_s: float, retr
             if proxy and _is_connect_err(e):
                 proxy = None
                 continue
-            if isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)):
-                break
             if m.startswith("HTTP 4") and "HTTP 429" not in m:
                 break
-            await asyncio.sleep(5 * min(attempt, 2))
-    raise _explain(last_err or LlmError("LLM 调用失败"), url, timeout_s)
+            attempt += 1
+            if attempt >= n_try:
+                break
+            wait_s = 2 * min(attempt, 4) if (_is_read_err(e) or _is_timeout_err(e)) else 5 * min(attempt, 2)
+            _notify_retry(on_retry, e, url, timeout_s, time.monotonic() - attempt_t0, attempt, n_try, wait_s)
+            await asyncio.sleep(wait_s)
+    raise _explain(
+        last_err or LlmError("LLM 调用失败"), url, timeout_s,
+        elapsed_s=time.monotonic() - t0, attempts=attempt if attempt > 0 else 1,
+    )
 
 
 async def probe_models(model_id=None) -> dict:

@@ -47,6 +47,14 @@ def test_pages_in_html_and_urls():
     assert 'data-api-act="edit"' in bundle
     assert "task-name-link" in bundle
     assert 'href="/t/\' + encodeURIComponent(t.id)' in bundle
+    ov_at = html.index('id="sec-overview"')
+    ov_end = html.find('</section>', ov_at)
+    ov = html[ov_at:ov_end]
+    assert 'id="taskQ"' in ov
+    assert 'id="taskSearch"' in ov
+    assert "taskMatches" in bundle
+    assert "filteredTasks" in bundle
+    assert "applyTaskFilter" in bundle
     assert "AI 值班扫描配置" in html
     ingest_at = html.index('id="sec-ingest"')
     wecom_at = html.index('id="sec-wecom"')

@@ -31,10 +31,84 @@ _YEAR_REAL_ITEM = re.compile(r"^\s*\d{1,3}[\.、．\)]\s*【", re.M)
 _ID_META_CLAUSE = re.compile(
     r"申报人(姓名|及项目)|有效证件姓名|封面申报人|出生日期|模板修改指引|基础信息说明"
 )
+_BEFORE_LABEL = re.compile(r"修改前\s*[：:]")
+_AFTER_LABEL = re.compile(r"修改后\s*[：:]")
+_CIRCLED_HEAD = re.compile(r"^[①②③④⑤⑥⑦⑧⑨⑩]")
+_REWRITE_CUE_SAN = re.compile(
+    r"合适吗|怎么会|不妥当|叙述混乱|不通顺|对口吗|语病|请将|改为|修改后"
+)
+_FORM_INSTRUCTION = re.compile(
+    r"填写内容应实事求是|均使用简体中文完成填报|中文\s*[（(]音译[)）]\s*名|"
+    r"2寸彩色正面|证明材料须严格按要求提供齐全|有关证明材料须严格按要求|"
+    r"本表中需要填报金额|引进地方原则上与用人单位所在地一致"
+)
+_AFFIRM_ONLY = re.compile(
+    r"^(?:证明材料齐全|材料齐全|已按要求提供|无问题|没问题)[。．.！!]*$"
+)
 
 
 def _compact(s: str) -> str:
     return re.sub(r"\s+", "", str(s or ""))
+
+
+def extract_before_after(text: str) -> tuple[str, str]:
+    """抽出年转模板条款里的「修改前 / 修改后」正文。"""
+    raw = str(text or "")
+    m = _BEFORE_LABEL.search(raw)
+    if not m:
+        return "", ""
+    rest = raw[m.end():]
+    m2 = _AFTER_LABEL.search(rest)
+    if not m2:
+        return rest.strip(), ""
+    before = rest[: m2.start()].strip()
+    after = rest[m2.end():].strip()
+    after = re.split(r"\n\s*(?:合计\s|【工作证明)", after, 1)[0].strip()
+    return before, after
+
+
+def first_changed_span(before: str, after: str) -> tuple[str, str]:
+    """修改前/后大段相同时，只取出真正改动的那一句，供定位锚点。"""
+    b, a = str(before or "").strip(), str(after or "").strip()
+    if not b or not a:
+        return b, a
+    if _compact(b) == _compact(a):
+        return "", ""
+    b_parts = [p.strip() for p in re.split(r"(?<=[。；;\n])", b) if p.strip()]
+    a_parts = [p.strip() for p in re.split(r"(?<=[。；;\n])", a) if p.strip()]
+    for x, y in zip(b_parts, a_parts):
+        if _compact(x) != _compact(y):
+            return x[:200], y[:200]
+    return b[:200], a[:200]
+
+
+def is_before_body_fragment(text: str) -> bool:
+    """「修改前」里的 ②主要技术能力 等正文被误切成独立条款。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if _BEFORE_LABEL.search(raw) or _AFTER_LABEL.search(raw):
+        return False
+    if re.match(r"^\s*\d{1,3}[\.、．\)]", raw):
+        return False
+    if _REWRITE_CUE_SAN.search(raw):
+        return False
+    return bool(_CIRCLED_HEAD.match(raw))
+
+
+def is_form_instruction_text(text: str) -> bool:
+    """填表须知/格式说明不是可执行修改。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if _REWRITE_CUE_SAN.search(raw) or _BEFORE_LABEL.search(raw):
+        return False
+    return bool(_FORM_INSTRUCTION.search(raw))
+
+
+def is_affirmation_only_opinion(text: str) -> bool:
+    blob = re.sub(r"\s+", "", str(text or ""))
+    return bool(_AFFIRM_ONLY.match(blob))
 
 
 def is_echo_app_opinion(app_text: str, op_text: str, app_name: str = "", op_name: str = "") -> bool:
@@ -218,6 +292,12 @@ def sanitize_opinion_blocks(
             if not skipped_year_meta:
                 notes.append("已跳过年转模板意见页眉（申报人姓名/出生日期等元数据，不改正文身份栏）")
                 skipped_year_meta = True
+            continue
+        if is_before_body_fragment(text):
+            notes.append("已跳过「修改前」申报书正文片段（只作定位锚点，不单独成条）")
+            continue
+        if is_form_instruction_text(text) or is_affirmation_only_opinion(text):
+            notes.append("已跳过填表须知/核对性说明（不改正文）")
             continue
 
         if not hj and (len(text) >= 120) and re.search(r"[一二三四五六七八九十]+是", text):

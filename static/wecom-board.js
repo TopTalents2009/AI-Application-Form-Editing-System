@@ -30,7 +30,7 @@
     offset: 0, limit: 80, total: 0, fromEnd: 0, hasEarlier: false, hasNewer: false, searchMode: false, replicas: [], tail: true,
     sessionKey: '', msgKey: '', sourceKey: '', pageItems: [], pick: { app: null, opinions: [] },
     watchGroups: [], watchOnly: true, focusMid: '', sessionReplicas: [], replicaMap: {},
-    railTab: 'ai', pendingLocate: null, locateHoldFiles: false, aiStale: false, bindPromptView: 'time_window',
+    railTab: 'ai', pendingLocate: null, locateHold: false, locateQuietUntil: 0, locateHoldFiles: false, aiStale: false, bindPromptView: 'time_window',
     bindOpenKeys: null
   };
   var wecomGroupTimer = null;
@@ -83,16 +83,19 @@
       seen[n] = 1;
       names.push(n);
     }
-    (copies || []).forEach(function (c) { add(c.source_label || c.label || c.source_id); });
-    (wecomState.replicas || []).forEach(function (r) { add(r.label || r.source_id); });
+    if (copies && copies.length) {
+      copies.forEach(function (c) { add(c.source_label || c.label || c.source_id); });
+    } else {
+      (wecomState.replicas || []).forEach(function (r) { add(r.label || r.source_id); });
+    }
     if (!names.length && wecomSourceParam()) add(wecomRemoteName());
     return names.length ? names.join('、') : '各电脑';
   }
   function wecomIdleCacheHint(copies) {
     var n = (copies || []).length;
-    if (!n) return '点击下载';
+    if (!n) return '点击下载。文件要在企业微信里打开过，才有缓存。';
     var names = (copies || []).map(function (c) { return c.source_label || c.source_id; }).filter(Boolean);
-    return '可查 ' + names.join(' · ') + ' 等拥有该会话的电脑 · 点击下载';
+    return '会话在 ' + names.join('、') + '。文件要在对应电脑的企业微信里打开过，才有缓存可下载。';
   }
   function wecomParseJsonAttr(el, name) {
     try {
@@ -150,7 +153,9 @@
         if (!quiet) renderWecomSources();
         else renderWecomSourcesIfChanged();
         loadWecomSessions(quiet);
-        if (wecomState.sessionId) loadWecomMessages(quiet);
+        if (wecomState.sessionId && !(quiet && (wecomState.pendingLocate || wecomState.locateHold))) {
+          loadWecomMessages(quiet);
+        }
       });
     }).catch(function (e) {
       if (st) st.innerHTML = '<span class="dot-bad">●</span> 检测失败：' + esc(e.message || e);
@@ -331,6 +336,7 @@
         aroundTime: opts.aroundTime || '',
         skipDates: !!opts.skipDates
       });
+      wecomRecOnSessionChange();
     }
     var chat = document.querySelector('.wecom-chat');
     if (chat && chat.scrollIntoView) chat.scrollIntoView({ block: 'nearest' });
@@ -996,6 +1002,7 @@
               if (staleEl) staleEl.hidden = false;
             }
           }
+          wecomRecOnSessionChange();
           list.querySelectorAll('.wecom-item-wrap').forEach(function (x) { x.classList.toggle('on', x === wrap); });
           var stream = document.getElementById('wecomStream');
           if (stream) stream.innerHTML = '<div class="wecom-empty">加载中…</div>';
@@ -1018,6 +1025,8 @@
     wecomState.pageItems = [];
     wecomState.msgKey = '';
     wecomState.focusMid = '';
+    wecomState.locateHold = false;
+    wecomState.locateQuietUntil = 0;
     wecomLoadingMore = false;
   }
   var wecomScrollToken = 0;
@@ -1072,6 +1081,8 @@
   function wecomOnStreamScroll() {
     var stream = document.getElementById('wecomStream');
     if (!stream || wecomState.searchMode || wecomLoadingMore) return;
+    if (wecomState.pendingLocate) return;
+    if (Date.now() < (wecomState.locateQuietUntil || 0)) return;
     if (!wecomState.sessionId || !(wecomState.pageItems || []).length) return;
     if (wecomState.hasEarlier && stream.scrollTop < 72) {
       wecomLoadingMore = true;
@@ -1100,6 +1111,9 @@
     }
     var aroundId = String(opts.aroundId || '').trim();
     var aroundTime = String(opts.aroundTime || '').trim();
+    if (quiet && !(opts.earlier || opts.newer) && !aroundId && !aroundTime && wecomState.locateHold) {
+      return;
+    }
     if (!wecomState.sessionId) {
       if (!quiet) {
         wecomFail(stream, '选择会话后显示消息。');
@@ -1136,7 +1150,7 @@
         if (!wecomMsgAlive(reqId, sid)) return;
         if (!res.ok) { if (!quiet) wecomFail(stream, (res.data && res.data.detail) || '搜索失败'); return; }
         var items = res.data.items || [];
-        if (sub) sub.textContent = '关键词「' + q + '」命中 ' + items.length + ' 条 · 来自 ' + wecomReplicaNames();
+        if (sub) sub.textContent = '关键词「' + q + '」命中 ' + items.length + ' 条 · 点击一条跳到原文 · 来自 ' + wecomReplicaNames();
         var key = wecomMsgKey(items);
         if (!(quiet && wecomState.msgKey === key)) {
           wecomState.msgKey = key;
@@ -1233,25 +1247,34 @@
       wecomFillChatSub(d, items, start, end);
       var key = wecomMsgKey(items);
       var focusMid = aroundId || wecomState.focusMid || '';
+      var aroundIndex = (d.aroundHit && d.aroundIndex != null) ? Number(d.aroundIndex) : -1;
       if (!(quiet && wecomState.msgKey === key)) {
         wecomState.msgKey = key;
-        renderWecomMsgs(stream, items, false, quiet, focusMid, focusMid ? '' : 'latest');
+        renderWecomMsgs(stream, items, false, quiet, focusMid, focusMid ? '' : 'latest', aroundIndex);
+      } else if (aroundIndex >= 0 && wecomHighlightIndex(aroundIndex)) {
+        /* already on the evidence row */
       } else if (focusMid) {
         wecomHighlightMid(focusMid);
       } else if (!quiet) {
         wecomScrollToLatest(stream);
       }
-      if (aroundId || (pend && pend.messageId)) {
+      if (aroundId || aroundTime || (pend && (pend.messageId || pend.time))) {
         var hitMid = aroundId || (pend && pend.messageId) || '';
-        if (d.aroundHit || (hitMid && wecomHighlightMid(hitMid))) {
+        var located = !!(d.aroundHit || wecomHighlightIndex(aroundIndex) || (hitMid && wecomHighlightMid(hitMid)));
+        if (located) {
           say(true, '已定位到聊天记录');
+          wecomState.locateHold = true;
+          wecomState.locateQuietUntil = Date.now() + 2500;
+          if (hitMid) wecomState.focusMid = hitMid;
+          wecomHighlightIndex(aroundIndex) || wecomHighlightMid(hitMid);
         } else {
           say(false, '各群记录中未找到对应原文');
+          wecomState.locateHold = false;
+          wecomState.focusMid = '';
         }
       }
       var holdFiles = wecomState.locateHoldFiles;
       var locateMid = aroundId || (pend && pend.messageId) || '';
-      wecomState.focusMid = '';
       wecomState.pendingLocate = null;
       wecomState.locateHoldFiles = false;
       if (holdFiles) {
@@ -1280,11 +1303,21 @@
     return url;
   }
   function wecomIsLocalCopy(c) {
-    return !!(c && (c.source_id === 'local' || c.kind === 'local'));
+    if (!c) return false;
+    var lab = String(c.source_label || c.label || '');
+    return !!(c.source_id === 'local' || c.kind === 'local' || lab === '本机');
+  }
+  function wecomCopyRank(c) {
+    if (wecomIsLocalCopy(c)) return 0;
+    var cur = wecomSourceParam();
+    if (cur && c && c.source_id === cur) return 1;
+    return 2;
   }
   function wecomSortCopies(copies) {
     return (copies || []).slice().sort(function (a, b) {
-      return (wecomIsLocalCopy(a) ? 0 : 1) - (wecomIsLocalCopy(b) ? 0 : 1);
+      var d = wecomCopyRank(a) - wecomCopyRank(b);
+      if (d) return d;
+      return String((a && a.source_id) || '').localeCompare(String((b && b.source_id) || ''));
     });
   }
   function wecomRememberReplicas(sid, reps) {
@@ -1478,16 +1511,13 @@
     }
     add(wecomThumbSrcFromLocal(f));
     add(wecomThumbSrcFromMedia(f && (f.mediaUrl || f.media_url) || ''));
-    wecomExpandCopies((f && f.copies) || [], (f && f.messageId) || '', (f && f.sessionId) || wecomState.sessionId).forEach(function (c) {
-      add(wecomThumbSrcFromCopy(c, f && f.filename));
-    });
     return out;
   }
   function wecomFileThumbSrc(f) {
     if (!wecomFileWantThumb(f)) return '';
     return wecomThumbSrcFromLocal(f) || wecomThumbSrcFromMedia(f.mediaUrl || f.media_url || '');
   }
-  function wecomThumbHtml(src, alt, cls, fallback) {
+  function wecomThumbHtml(src, alt, cls, fallback, meta) {
     var media = [];
     var files = [];
     var seen = {};
@@ -1502,10 +1532,15 @@
     if (Array.isArray(fallback)) fallback.forEach(add);
     else add(fallback);
     var isFiles = (cls || '').indexOf('wecom-files-thumb') >= 0;
-    if (!media.length && !files.length && !isFiles) return '';
+    var copies = wecomExpandCopies((meta && meta.copies) || [], (meta && meta.messageId) || '', (meta && meta.sessionId) || wecomState.sessionId);
+    if (!media.length && !files.length && !isFiles && !copies.length) return '';
     var extra = '';
     if (media.length) extra += ' data-media="' + escAttr(media.join('\n')) + '"';
     if (files.length) extra += ' data-file-srcs="' + escAttr(files.join('\n')) + '"';
+    meta = meta || {};
+    if (copies.length) extra += ' data-copies="' + encodeURIComponent(JSON.stringify(copies)) + '"';
+    if (meta.name) extra += ' data-name="' + escAttr(meta.name) + '"';
+    extra += ' title="有缓存时显示原图"';
     var boxCls = 'wecom-thumb-box' + (isFiles ? '' : ' wecom-thumb-box-chat');
     return '<span class="' + boxCls + '"' + extra + '><img class="' + (cls || 'wecom-thumb') + '" alt="预览" hidden referrerpolicy="no-referrer"></span>';
   }
@@ -1571,6 +1606,60 @@
       })(wecomThumbFileQ.shift());
     }
   }
+  var wecomThumbPeerQ = [];
+  var wecomThumbPeerN = 0;
+  function wecomThumbPeerFetch(payload, done) {
+    wecomThumbPeerQ.push({ payload: payload, done: done, deadline: Date.now() + 70000 });
+    wecomThumbPeerPump();
+  }
+  function wecomThumbPeerPump() {
+    while (wecomThumbPeerN < 2 && wecomThumbPeerQ.length) {
+      (function (job) {
+        wecomThumbPeerN += 1;
+        function finish(url) {
+          job.done(url || '');
+          wecomThumbPeerN -= 1;
+          wecomThumbPeerPump();
+        }
+        function tick(waitS) {
+          fetch('/api/wecom/preview-image', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', Accept: 'image/*,application/json' },
+            body: JSON.stringify(Object.assign({}, job.payload, { wait_s: waitS }))
+          }).then(function (r) {
+            var ct = (r.headers.get('content-type') || '').toLowerCase();
+            if (r.status === 202 || r.status === 204) {
+              if (Date.now() > job.deadline) {
+                finish('');
+                return;
+              }
+              setTimeout(function () { tick(0); }, 2000);
+              return;
+            }
+            if (!r.ok || ct.indexOf('json') >= 0) {
+              finish('');
+              return;
+            }
+            return r.blob().then(function (blob) {
+              if (!blob || blob.size < 24 || (blob.type && blob.type.indexOf('json') >= 0)) {
+                finish('');
+                return;
+              }
+              return blob.slice(0, 16).arrayBuffer().then(function (buf) {
+                if (!wecomThumbBlobLooksImage(buf)) {
+                  finish('');
+                  return;
+                }
+                finish(URL.createObjectURL(blob));
+              });
+            });
+          }).catch(function () { finish(''); });
+        }
+        tick(50);
+      })(wecomThumbPeerQ.shift());
+    }
+  }
   function wecomBindThumbs(root) {
     if (!root) return;
     function loadBox(box) {
@@ -1594,6 +1683,7 @@
         img.removeAttribute('src');
         box.classList.remove('has-img');
         box.setAttribute('data-thumb-state', 'miss');
+        box.title = '各电脑都没有这张图的缓存。请先在企业微信里打开过该图，再刷新。';
       }
       function tryFiles(i, after) {
         if (i >= files.length) {
@@ -1625,9 +1715,26 @@
         probe.referrerPolicy = 'no-referrer';
         probe.src = url;
       }
+      function tryPeers(after) {
+        var copies = wecomParseJsonAttr(box, 'data-copies');
+        if (!copies.length) {
+          after();
+          return;
+        }
+        box.title = '正在向对方电脑取这张图，无需点下载…';
+        wecomThumbPeerFetch({
+          copies: copies,
+          name: box.getAttribute('data-name') || '',
+          session_id: wecomState.sessionId || '',
+          message_id: Number((copies[0] && copies[0].message_id) || 0)
+        }, function (url) {
+          if (url) show(url);
+          else after();
+        });
+      }
       var preferFiles = files.length > 0;
-      if (preferFiles) tryFiles(0, function () { tryMedia(0, miss); });
-      else tryMedia(0, function () { tryFiles(0, miss); });
+      if (preferFiles) tryFiles(0, function () { tryMedia(0, function () { tryPeers(miss); }); });
+      else tryMedia(0, function () { tryFiles(0, function () { tryPeers(miss); }); });
     }
     var boxes = root.querySelectorAll('.wecom-thumb-box');
     function boxInView(b) {
@@ -1749,7 +1856,8 @@
   }
   function wecomPcsHtml(copies) {
     return '<div class="wecom-pcs">' + copies.map(function (c, i) {
-      return '<span class="wecom-pc" data-pc="' + i + '">' + esc(c.source_label || c.source_id || '') + '</span>';
+      var lab = c.source_label || c.source_id || '';
+      return '<span class="wecom-pc" data-pc="' + i + '" title="将查询「' + escAttr(lab) + '」是否有文件缓存">' + esc(lab) + '</span>';
     }).join('') + '</div>';
   }
   function wecomSetPcState(wrap, idx, cls) {
@@ -1757,7 +1865,7 @@
     var chips = wrap.querySelectorAll('.wecom-pc');
     if (chips[idx]) chips[idx].className = 'wecom-pc' + (cls ? ' ' + cls : '');
   }
-  function renderWecomMsgs(stream, items, fromSearch, quiet, focusMid, anchor) {
+  function renderWecomMsgs(stream, items, fromSearch, quiet, focusMid, anchor, aroundIndex) {
     if (!items.length) {
       if (!quiet || !stream.querySelector('.wecom-msg')) {
         wecomFail(stream, fromSearch ? '没有命中的消息' : '该时间范围内没有消息');
@@ -1774,7 +1882,7 @@
       var copies = wecomCopiesOf(m);
       var mid = m.message_id || (copies[0] && copies[0].message_id) || '';
       var thumbSrc = wecomThumbSrc(m);
-      var thumbFb = copies.map(function (c) { return wecomThumbSrcFromCopy(c, fname); }).filter(Boolean);
+      var thumbFb = [];
       if (m.media_url) thumbFb.push(wecomThumbSrcFromMedia(m.media_url));
       var hasThumb = wecomIsImage(m);
       var showCard = wecomHasFile(m);
@@ -1785,7 +1893,7 @@
       if (showCard && /系统消息/.test(typ)) typ = '文件';
       var extra = '';
       if (hasThumb) {
-        extra += wecomThumbHtml(thumbSrc, '预览', '', thumbFb);
+        extra += wecomThumbHtml(thumbSrc, '预览', '', thumbFb, { copies: copies, name: fname, messageId: mid, sessionId: wecomState.sessionId });
         if (copies.length && !showCard) {
           extra += '<div><button type="button" class="wecom-orig" data-wecom-dl="' + escAttr(mid) + '" data-name="' + escAttr(fname) + '" data-copies="' + encodeURIComponent(JSON.stringify(copies)) + '">下载原文件</button></div>';
         }
@@ -1814,6 +1922,7 @@
       }
       var pickHtml = picks.length ? '<div class="wecom-pickrow">' + picks.join('') + '</div>' : '';
       var cls = 'wecom-msg';
+      if (fromSearch) cls += ' jump';
       if (wecomPickIsApp(m)) cls += ' is-app';
       if (wecomPickIsOpFile(m) || wecomPickIsOpText(m)) cls += ' is-op';
       var mids = [String(mid || '')];
@@ -1821,7 +1930,7 @@
         var cm = String((c && c.message_id) || '');
         if (cm && mids.indexOf(cm) < 0) mids.push(cm);
       });
-      return '<div class="' + cls + '" data-i="' + i + '" data-mid="' + escAttr(mid) + '" data-mids="' + escAttr(mids.join(',')) + '"><div class="meta"><span class="who">' + esc(who) + '</span><span>' + esc(when) + (typ ? ' · ' + esc(typ) : '') + '</span></div>' +
+      return '<div class="' + cls + '" data-i="' + i + '" data-mid="' + escAttr(mid) + '" data-mids="' + escAttr(mids.join(',')) + '" data-time="' + escAttr(when) + '"' + (fromSearch ? ' title="点击跳到这条在聊天记录中的位置"' : '') + '><div class="meta"><span class="who">' + esc(who) + '</span><span>' + esc(when) + (typ ? ' · ' + esc(typ) : '') + '</span></div>' +
         (text ? '<div class="body">' + esc(text) + '</div>' : '') + extra + pickHtml +
         '<div class="wecom-intent-after" hidden></div></div>';
     }).join('') + '</div>';
@@ -1847,7 +1956,21 @@
     });
     wecomPickEnsureBar();
     wecomPickRefreshBar();
+    if (fromSearch) {
+      stream.querySelectorAll('.wecom-msg.jump').forEach(function (row) {
+        row.addEventListener('click', function (ev) {
+          if (ev.target.closest('button, a, input, .wecom-pick, .wecom-thumb-box, [data-wecom-dl], [data-wecom-locate]')) return;
+          wecomSearchJump(row);
+        });
+      });
+    }
+    if (typeof aroundIndex === 'number' && aroundIndex >= 0 && wecomHighlightIndex(aroundIndex)) {
+      return;
+    }
     if (focusMid && wecomHighlightMid(focusMid)) {
+      return;
+    }
+    if (focusMid || wecomState.locateHold) {
       return;
     }
     if (anchor === 'prepend') {
@@ -1875,14 +1998,44 @@
     }
     return null;
   }
-  function wecomHighlightMid(mid) {
+  function wecomHighlightEl(hit) {
     var stream = document.getElementById('wecomStream');
-    var hit = wecomFindMsgEl(stream, mid);
     if (!hit) return false;
     if (stream) stream.querySelectorAll('.wecom-msg.hit').forEach(function (el) { el.classList.remove('hit'); });
     hit.classList.add('hit');
-    if (hit.scrollIntoView) hit.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (hit.scrollIntoView) hit.scrollIntoView({ behavior: 'auto', block: 'center' });
     return true;
+  }
+  function wecomHighlightIndex(idx) {
+    var stream = document.getElementById('wecomStream');
+    if (!stream || idx == null || idx < 0) return false;
+    var nodes = stream.querySelectorAll('.wecom-msg');
+    if (idx >= nodes.length) return false;
+    return wecomHighlightEl(nodes[idx]);
+  }
+  function wecomHighlightMid(mid) {
+    var stream = document.getElementById('wecomStream');
+    return wecomHighlightEl(wecomFindMsgEl(stream, mid));
+  }
+  function wecomSearchJump(el) {
+    if (!el || !wecomState.sessionId) return;
+    var mid = String(el.getAttribute('data-mid') || '').trim();
+    var time = String(el.getAttribute('data-time') || '').trim();
+    if (!mid && !time) {
+      say(false, '这条没有对应的聊天记录位置');
+      return;
+    }
+    wecomState.searchMode = false;
+    wecomState.pendingLocate = {
+      sessionId: wecomState.sessionId,
+      sessionName: wecomState.sessionName,
+      messageId: mid,
+      time: time,
+      skipDates: true
+    };
+    wecomState.focusMid = mid;
+    wecomState.locateHold = true;
+    loadWecomMessages(false, { aroundId: mid, aroundTime: time, skipDates: true });
   }
   function wecomGoChatSec() {
     var sec = document.getElementById('sec-wecom') || document.getElementById('wecomHome');
@@ -1950,6 +2103,14 @@
     wecomState.locateHoldFiles = holdFiles || wecomState.locateHoldFiles;
     wecomState.focusMid = mid;
     wecomState.offset = 0;
+    wecomState.pendingLocate = {
+      sessionId: sid,
+      sessionName: sname,
+      messageId: mid,
+      time: time,
+      skipDates: true
+    };
+    wecomState.locateHold = true;
     loadWecomMessages(false, { aroundId: mid, aroundTime: time, skipDates: true });
   }
   function wecomIntentKey(m) {
@@ -2464,7 +2625,7 @@
             mids: aiMids
           }));
           html += '<div class="wecom-files-row' + (wantThumb ? ' is-img' : '') + '"><input type="checkbox" data-file="1" data-key="' + escAttr(key) + '" data-name="' + escAttr(f.filename) + '" data-mid="' + escAttr(f.messageId) + '"' + on + '>' +
-            (wantThumb ? wecomThumbHtml(thumbSrc, '预览', 'wecom-files-thumb', thumbFb) : '') +
+            (wantThumb ? wecomThumbHtml(thumbSrc, '预览', 'wecom-files-thumb', thumbFb, { copies: wecomExpandCopies(f.copies || [], f.messageId, f.sessionId || wecomState.sessionId), name: f.filename, messageId: f.messageId, sessionId: f.sessionId || wecomState.sessionId }) : '') +
             '<button type="button" class="nm wecom-files-ai" title="' + escAttr((f.filename || shownName) + '　在最新解读记录中查看此文件') + '" data-ai-file="' + aiJump + '">' + esc(shownName) + wecomFileUploadTag(f) + '</button>' +
             '<span class="wecom-files-who" title="' + escAttr('发出人 ' + who + ' 发出时间 ' + when + (why ? '　' + why : '') + (f.attachId ? '　编号 ' + f.attachId : '') + (f.uploadNote ? '　' + f.uploadNote : '')) + '">' +
             '<em>发出人</em>' + esc(who) + '<em>发出时间</em>' + esc(when) +
@@ -3060,29 +3221,32 @@
       return;
     }
     btn.disabled = true;
-    var idx = 0;
-    var lastDetail = '';
-    var tried = [];
-    function wecomCopyFailHint(detail, label) {
-      var d = String(detail || '').trim();
-      var who = '「' + (label || '该电脑') + '」';
-      if (/message not found/i.test(d)) {
-        return who + '会话记录里没有这条消息（不是整批都没查到）';
-      }
-      if (!d) return who + '未缓存';
-      if (d.indexOf(who) === 0 || d.indexOf('「') === 0) return d;
-      return who + d;
+    copies.forEach(function (_c, i) { wecomSetPcState(wrap, i, 'wait'); });
+    var names = wecomReplicaNames(copies);
+    var first = copies[0] || {};
+    var firstLab = first.source_label || first.source_id || '本机';
+    btn.textContent = '查询中';
+    wecomSetFileStatus(btn, '正在查缓存，优先「' + firstLab + '」（会话在 ' + names + '）…', 'wait');
+    var hung = setTimeout(function () {
+      wecomSetFileStatus(btn, '还在等助手回传，未卡住。文件要在企微里打开过才有缓存。', 'wait');
+    }, 8000);
+    var deadline = Date.now() + 90000;
+    function markTried(tried, hitLabel) {
+      copies.forEach(function (c, i) {
+        var lab = c.source_label || c.source_id || '';
+        if (hitLabel && (lab === hitLabel || c.source_id === hitLabel)) {
+          wecomSetPcState(wrap, i, 'hit');
+          return;
+        }
+        var row = null;
+        (tried || []).forEach(function (t) {
+          if (t && (t.source_id === c.source_id || t.label === lab)) row = t;
+        });
+        if (row && row.kind === 'file') wecomSetPcState(wrap, i, 'hit');
+        else if (row) wecomSetPcState(wrap, i, 'miss');
+      });
     }
-    function failAll() {
-      btn.textContent = btn.classList.contains('wecom-orig') ? '原文件未缓存' : '未缓存';
-      btn.disabled = false;
-      var names = wecomReplicaNames(copies);
-      var sum = '已查 ' + copies.length + ' 台电脑（' + names + '），均未取到文件。';
-      if (tried.length) sum += ' ' + tried.join('；');
-      else if (lastDetail) sum += ' ' + lastDetail;
-      wecomSetFileStatus(btn, sum, 'bad');
-    }
-    function saveBlob(blob, label, copyIdx) {
+    function saveBlob(blob, label) {
       var href = URL.createObjectURL(blob);
       var a = document.createElement('a');
       a.href = href;
@@ -3093,101 +3257,73 @@
       URL.revokeObjectURL(href);
       btn.textContent = '已下载';
       btn.disabled = false;
-      wecomSetPcState(wrap, copyIdx, 'hit');
-      wecomSetFileStatus(btn, '已从「' + label + '」下载。', 'ok');
+      wecomSetFileStatus(btn, '已从「' + (label || firstLab) + '」下载。', 'ok');
     }
-    function tryNext() {
-      if (idx >= copies.length) {
-        failAll();
-        return;
+    function failMsg(detail) {
+      btn.textContent = btn.classList.contains('wecom-orig') ? '原文件未缓存' : '未缓存';
+      btn.disabled = false;
+      var d = String(detail || '').trim();
+      if (!d || /均未缓存|均未取到/.test(d)) {
+        d = names + ' 有该会话记录，但没有该文件的缓存。请先在对应电脑的企业微信里打开过此文件，再下载。';
       }
-      var copyIdx = idx;
-      var c = copies[idx++];
-      var label = c.source_label || c.source_id || '';
-      var url = wecomFileHref(c, name);
-      if (!url) {
-        wecomSetPcState(wrap, copyIdx, 'miss');
-        tryNext();
-        return;
-      }
-      wecomSetPcState(wrap, copyIdx, 'wait');
-      btn.textContent = (copyIdx + 1) + '/' + copies.length;
-      wecomSetFileStatus(btn, '正在查「' + label + '」缓存（' + (copyIdx + 1) + '/' + copies.length + '）…', 'wait');
-      var deadline = Date.now() + 90000;
-      var hung = setTimeout(function () {
-        wecomSetFileStatus(btn, '「' + label + '」还在等助手回传，未卡住…', 'wait');
-      }, 8000);
-      function tick() {
-        var ac = window.AbortController ? new AbortController() : null;
-        var kill = setTimeout(function () { if (ac) ac.abort(); }, 25000);
-        fetch(url, ac ? { signal: ac.signal } : {}).then(function (r) {
-          clearTimeout(kill);
-          var ct = (r.headers.get('content-type') || '').toLowerCase();
-          if (r.status === 202) {
-            clearTimeout(hung);
-            wecomSetFileStatus(btn, '已通知「' + label + '」助手回传，正在等文件…', 'wait');
+      wecomSetFileStatus(btn, d, 'bad');
+    }
+    function tick() {
+      fetch('/api/wecom/files', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/octet-stream,application/json' },
+        body: JSON.stringify({ copies: copies })
+      }).then(function (r) {
+        var ct = (r.headers.get('content-type') || '').toLowerCase();
+        if (r.status === 202) {
+          return r.json().then(function (j) {
+            markTried((j && j.tried) || [], '');
+            wecomSetFileStatus(btn, (j && j.detail) || '已通知助手回传，正在等文件…', 'wait');
             if (Date.now() > deadline) {
-              lastDetail = '「' + label + '」等待超时。请确认该电脑企业微信助手在线，并打开过此文件。';
-              tried.push(lastDetail);
-              wecomSetPcState(wrap, copyIdx, 'miss');
-              tryNext();
+              clearTimeout(hung);
+              failMsg((j && j.detail) || ('已通知「' + names + '」回传，仍未送到。请确认助手在线，并在企业微信里打开过此文件。'));
               return;
             }
             setTimeout(tick, 2000);
-            return;
-          }
-          clearTimeout(hung);
-          if (r.status === 404 || (r.ok && ct.indexOf('json') >= 0)) {
-            return r.json().then(function (j) {
-              lastDetail = wecomCopyFailHint((j && j.detail) || '', label);
-              tried.push(lastDetail);
-              wecomSetPcState(wrap, copyIdx, 'miss');
-              tryNext();
-            }).catch(function () {
-              lastDetail = wecomCopyFailHint('', label);
-              tried.push(lastDetail);
-              wecomSetPcState(wrap, copyIdx, 'miss');
-              tryNext();
-            });
-          }
-          if (!r.ok) {
-            return r.json().then(function (j) {
-              lastDetail = wecomCopyFailHint((j && j.detail) || ('HTTP ' + r.status), label);
-              tried.push(lastDetail);
-              wecomSetPcState(wrap, copyIdx, 'miss');
-              tryNext();
-            }).catch(function () {
-              lastDetail = '「' + label + '」失败';
-              tried.push(lastDetail);
-              wecomSetPcState(wrap, copyIdx, 'miss');
-              tryNext();
-            });
-          }
-          return r.blob().then(function (blob) {
-            if (!blob || blob.size < 4) {
-              lastDetail = '「' + label + '」空文件';
-              tried.push(lastDetail);
-              wecomSetPcState(wrap, copyIdx, 'miss');
-              tryNext();
+          }).catch(function () {
+            if (Date.now() > deadline) {
+              clearTimeout(hung);
+              failMsg('');
               return;
             }
-            saveBlob(blob, label, copyIdx);
+            setTimeout(tick, 2000);
           });
-        }).catch(function (e) {
-          clearTimeout(kill);
-          clearTimeout(hung);
-          var aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
-          lastDetail = aborted
-            ? ('「' + label + '」查询超时')
-            : (e.message || ('「' + label + '」请求失败'));
-          tried.push(lastDetail);
-          wecomSetPcState(wrap, copyIdx, 'miss');
-          tryNext();
+        }
+        clearTimeout(hung);
+        if (r.status === 404 || (r.ok && ct.indexOf('json') >= 0 && ct.indexOf('octet') < 0 && ct.indexOf('image') < 0)) {
+          return r.json().then(function (j) {
+            markTried((j && j.tried) || [], '');
+            failMsg((j && j.detail) || '');
+          }).catch(function () { failMsg(''); });
+        }
+        if (!r.ok) {
+          return r.json().then(function (j) {
+            markTried((j && j.tried) || [], '');
+            failMsg((j && j.detail) || ('HTTP ' + r.status));
+          }).catch(function () { failMsg('下载失败'); });
+        }
+        var hit = '';
+        try { hit = decodeURIComponent(r.headers.get('X-Wecom-Cache-From') || ''); } catch (e) { hit = r.headers.get('X-Wecom-Cache-From') || ''; }
+        return r.blob().then(function (blob) {
+          if (!blob || blob.size < 4) {
+            failMsg('「' + (hit || firstLab) + '」空文件');
+            return;
+          }
+          markTried([], hit || firstLab);
+          saveBlob(blob, hit || firstLab);
         });
-      }
-      tick();
+      }).catch(function (e) {
+        clearTimeout(hung);
+        failMsg(e.message || '请求失败');
+      });
     }
-    tryNext();
+    tick();
   }
   function wecomBoardEl() {
     return document.querySelector('.wecom-board');
@@ -3205,8 +3341,10 @@
     });
     var aiPane = document.getElementById('wecomRailAi');
     var filesPane = document.getElementById('wecomRailFiles');
+    var recPane = document.getElementById('wecomRailRec');
     if (aiPane) aiPane.hidden = wecomState.railTab !== 'ai';
     if (filesPane) filesPane.hidden = wecomState.railTab !== 'files';
+    if (recPane) recPane.hidden = wecomState.railTab !== 'rec';
   }
   var WECOM_RAIL_W_KEY = 'wecomRailWidthPx';
   var WECOM_RAIL_W_MIN = 280;
@@ -3273,7 +3411,7 @@
     });
   }
   function wecomRailOpen(tab) {
-    wecomState.railTab = tab === 'files' ? 'files' : 'ai';
+    wecomState.railTab = (tab === 'files' || tab === 'rec') ? tab : 'ai';
     var rail = wecomRailEl();
     if (rail) rail.hidden = false;
     if (wecomBoardEl()) wecomBoardEl().classList.add('has-rail');
@@ -4756,6 +4894,7 @@
   var idTracePage = 1;
   var idTraceOpen = {};
   var idTraceDetail = {};
+  var idTraceInflight = {};
   function idTraceFilteredItems() {
     var qel = document.getElementById('idTraceQ');
     var q = ((qel && qel.value) || '').trim().toLowerCase();
@@ -4835,19 +4974,27 @@
       }
       return;
     }
+    if (idTraceInflight[aid]) return;
     var bd = el && el.querySelector('.id-trace-id-bd');
     if (bd) bd.innerHTML = '<div class="wecom-empty">正在用 Gemini 判断文件类型和修改意见…</div>';
+    idTraceInflight[aid] = true;
     fetch('/api/wecom/id-trace?q=' + encodeURIComponent(aid) + '&lite=1', { credentials: 'same-origin' })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (x) {
         if (!x.ok) throw new Error((x.j && (x.j.detail || x.j.message)) || '加载失败');
         idTraceDetail[aid] = x.j;
-        var host = el && el.querySelector('.id-trace-id-bd');
+        var host = document.querySelector('details.id-trace-id[data-id-trace-aid="' + aid.replace(/[^\d]/g, '') + '"] .id-trace-id-bd')
+          || (el && el.querySelector('.id-trace-id-bd'));
         if (host) host.innerHTML = idTraceDetailHtml(x.j, { embedded: true });
       })
       .catch(function (e) {
-        var host = el && el.querySelector('.id-trace-id-bd');
-        if (host) host.innerHTML = '<div class="wecom-empty">' + esc(e.message || '加载失败') + '</div>';
+        var net = e && (e.name === 'AbortError' || /abort|Failed to fetch|NetworkError|Load failed/i.test(String(e.message || e)));
+        var host = document.querySelector('details.id-trace-id[data-id-trace-aid="' + aid.replace(/[^\d]/g, '') + '"] .id-trace-id-bd')
+          || (el && el.querySelector('.id-trace-id-bd'));
+        if (host) host.innerHTML = '<div class="wecom-empty">' + esc(net ? '请再点开一次' : (e.message || '加载失败')) + '</div>';
+      })
+      .then(function () {
+        delete idTraceInflight[aid];
       });
   }
   function idTraceJumpAid(aid) {
@@ -4982,6 +5129,518 @@
     loadIdTraceOverview();
   }
 
+  var wecomRecCache = { sessionId: '', data: null };
+  var wecomRecScanGen = 0;
+  var wecomRecQuery = '';
+  function wecomRecBox() {
+    return document.getElementById('wecomRecBox');
+  }
+  function wecomRecPayload(m) {
+    var fname = wecomFileName(m);
+    return {
+      message_id: m.message_id || m.messageId || '',
+      sender: m.sender || '',
+      time_text: m.time_text || m.time || '',
+      text: String(m.text || m.snippet || ''),
+      snippet: String(m.snippet || ''),
+      attachment_name: fname || m.attachment_name || '',
+      filename: fname || '',
+      extra_content: m.extra_content || '',
+      refer_id: m.refer_id || m.referid || m.quoted_message_id || '',
+      quote: m.quote || m.refer || null
+    };
+  }
+  function wecomRecHasRun(data) {
+    data = data || {};
+    if (data.ran === true) return true;
+    if (data.ran === false) return false;
+    return !!(data.updatedAt || data.hasCursor || ((data.cards || []).length));
+  }
+  var wecomRecBusy = false;
+  function wecomRecSetBtnBusy(busy) {
+    wecomRecBusy = !!busy;
+    var recBtn = document.getElementById('wecomRecBtn');
+    if (recBtn) {
+      recBtn.disabled = wecomRecBusy;
+      recBtn.textContent = wecomRecBusy ? '扫描中…' : '推荐人才';
+    }
+    var scanBtn = document.getElementById('wecomRecScanBtn');
+    var fullBtn = document.getElementById('wecomRecFullBtn');
+    if (scanBtn) scanBtn.disabled = wecomRecBusy;
+    if (fullBtn) fullBtn.disabled = wecomRecBusy;
+    document.querySelectorAll('.wecom-rec-ov').forEach(function (btn) {
+      btn.disabled = wecomRecBusy;
+    });
+  }
+  function wecomRecOnSessionChange() {
+    wecomRecScanGen += 1;
+    if (wecomRecCache.sessionId && wecomRecCache.sessionId !== wecomState.sessionId) {
+      wecomRecCache = { sessionId: '', data: null };
+      wecomRecQuery = '';
+    }
+    if (wecomRailIsOpen() && wecomState.railTab === 'rec' && wecomState.sessionId) {
+      wecomRecSetBtnBusy(true);
+      wecomRecPaintProgress('正在读取本群进度…', { phase: 'merging', batch: 0, scanned: 0 }, wecomState.sessionId);
+      wecomRecFollowOrLoad();
+    } else {
+      wecomRecSetBtnBusy(false);
+      wecomRecHideProgress();
+    }
+  }
+  function wecomRecTimedJson(url, timeoutMs) {
+    var ctrl = new AbortController();
+    var t = setTimeout(function () { try { ctrl.abort(); } catch (e0) {} }, timeoutMs || 4000);
+    return fetch(url, { credentials: 'same-origin', signal: ctrl.signal })
+      .then(function (r) { return r.json(); })
+      .finally(function () { clearTimeout(t); });
+  }
+  function wecomRecFollowOrLoad() {
+    var sid = wecomState.sessionId;
+    if (!sid) return;
+    wecomRecTimedJson('/api/wecom/recommend-scan/progress?session_id=' + encodeURIComponent(sid), 4000)
+      .then(function (p) {
+        if (sid !== wecomState.sessionId) return;
+        if (p && p.running) {
+          wecomRecWatch(sid, p.full ? '正在全量扫描本群聊天…' : '正在从上次断点扫新消息…');
+          return;
+        }
+        wecomRecSetBtnBusy(false);
+        wecomRecHideProgress();
+        wecomRecLoad(true);
+      })
+      .catch(function () {
+        if (sid !== wecomState.sessionId) return;
+        wecomRecPaintProgress('本群任务进度暂时读不到，仍可能在合并或扫描…', { phase: 'merging', batch: 0, scanned: 0 }, sid);
+        wecomRecLoad(true);
+        wecomRecWatch(sid, '正在执行本群推荐扫描…');
+      });
+  }
+  function wecomRecToggle() {
+    if (!wecomState.sessionId) { say(false, '请先打开一个群聊'); return; }
+    wecomRailOpen('rec');
+    wecomRecSetBtnBusy(true);
+    wecomRecPaintProgress('正在读取本群进度…', { phase: 'merging', batch: 0, scanned: 0 }, wecomState.sessionId);
+    wecomRecFollowOrLoad();
+  }
+  function wecomRecEnsureShell() {
+    var box = wecomRecBox();
+    if (!box) return null;
+    var prog = document.getElementById('wecomRecProg');
+    var body = document.getElementById('wecomRecBody');
+    if (!prog || !body || prog.parentNode !== box || body.parentNode !== box) {
+      box.innerHTML = '<div class="wecom-rec-prog" id="wecomRecProg" hidden></div><div id="wecomRecBody"></div>';
+    }
+    return box;
+  }
+  function wecomRecHideProgress() {
+    var prog = document.getElementById('wecomRecProg');
+    if (prog) prog.hidden = true;
+  }
+  function wecomRecNormQ(s) {
+    return String(s || '').replace(/\s+/g, '').trim();
+  }
+  function wecomRecTid(c) {
+    return String((c && c.talentId) || '').replace(/\s+/g, '').trim();
+  }
+  function wecomRecFilterCards(cards) {
+    var q = wecomRecNormQ(wecomRecQuery);
+    var rows = (cards || []).slice().reverse();
+    if (!q) return rows;
+    return rows.filter(function (c) {
+      var tid = wecomRecTid(c);
+      return tid === q || tid.indexOf(q) === 0;
+    });
+  }
+  function wecomRecBindBar() {
+    var scanBtn = document.getElementById('wecomRecScanBtn');
+    if (scanBtn) scanBtn.addEventListener('click', function () { wecomRecScan(false); });
+    var fullBtn = document.getElementById('wecomRecFullBtn');
+    if (fullBtn) fullBtn.addEventListener('click', function () { wecomRecScan(true); });
+    var expBtn = document.getElementById('wecomRecExportBtn');
+    if (expBtn) expBtn.addEventListener('click', wecomRecExport);
+  }
+  function wecomRecBindSearch() {
+    var qIn = document.getElementById('wecomRecQ');
+    if (!qIn) return;
+    qIn.addEventListener('input', function () {
+      wecomRecQuery = qIn.value || '';
+      wecomRecRender(wecomRecCache.data);
+    });
+    qIn.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      wecomRecQuery = qIn.value || '';
+      wecomRecRender(wecomRecCache.data);
+      var q = wecomRecNormQ(wecomRecQuery);
+      if (!q) return;
+      var hits = wecomRecFilterCards((wecomRecCache.data && wecomRecCache.data.cards) || []);
+      if (!hits.length) say(false, '本群没有编号 ' + q + ' 的推荐卡');
+    });
+  }
+  function wecomRecRender(data) {
+    wecomRecEnsureShell();
+    var box = document.getElementById('wecomRecBody') || wecomRecBox();
+    if (!box) return;
+    var keepFocus = document.activeElement && document.activeElement.id === 'wecomRecQ';
+    var caret = 0;
+    var curQ = document.getElementById('wecomRecQ');
+    if (keepFocus && curQ) {
+      try { caret = curQ.selectionStart || 0; } catch (e0) { caret = (curQ.value || '').length; }
+    }
+    data = data || wecomRecCache.data || {};
+    var cards = data.cards || [];
+    var counts = data.counts || {};
+    var ran = wecomRecHasRun(data);
+    var btns = '<div class="wecom-rec-btns">'
+      + '<button type="button" class="mini" id="wecomRecScanBtn">扫新消息</button> '
+      + '<button type="button" class="mini" id="wecomRecFullBtn">重新全量扫</button>'
+      + (ran ? ' <button type="button" class="mini" id="wecomRecExportBtn">导出</button>' : '')
+      + '</div>';
+    if (!ran) {
+      box.innerHTML = '<div class="wecom-rec-bar">' + btns + '</div>';
+      wecomRecBindBar();
+      return;
+    }
+    var q = wecomRecNormQ(wecomRecQuery);
+    var shown = wecomRecFilterCards(cards);
+    var search = '<label class="wecom-rec-search"><span>编号</span>'
+      + '<input id="wecomRecQ" type="search" value="' + escAttr(wecomRecQuery) + '" placeholder="输入人才编号找卡" autocomplete="off"></label>';
+    var meta = '成功 ' + (counts.accepted || 0)
+      + ' · 失败 ' + (counts.rejected || 0)
+      + ' · 暂缓 ' + (counts.hold || 0)
+      + ' · 待确认 ' + (counts.pending || 0)
+      + ' · 无法判断 ' + (counts.unclear || 0);
+    if (data.updatedAt) meta += '　' + data.updatedAt;
+    if (q) meta += '　找到 ' + shown.length + ' / ' + cards.length + ' 张';
+    var html = '<div class="wecom-rec-bar">'
+      + search
+      + btns
+      + '</div>'
+      + '<div class="wecom-rec-meta">' + esc(meta) + '</div>';
+    if (!cards.length) {
+      html += '<div class="wecom-empty">本会话扫过，还没有推荐卡。</div>';
+    } else if (!shown.length) {
+      html += '<div class="wecom-empty">本群没有编号 ' + esc(q) + ' 的推荐卡。</div>';
+    } else {
+      html += '<div class="wecom-rec-list">';
+      shown.forEach(function (c) {
+        var st = c.status || 'pending';
+        var ovDis = wecomRecBusy ? ' disabled' : '';
+        var ovHtml = '';
+        if (st !== 'accepted') {
+          ovHtml += '<button type="button" class="mini wecom-rec-ov" data-id="' + escAttr(c.id) + '" data-st="accepted"' + ovDis + '>标为成功</button>';
+        }
+        if (st !== 'rejected') {
+          ovHtml += (ovHtml ? ' ' : '')
+            + '<button type="button" class="mini wecom-rec-ov" data-id="' + escAttr(c.id) + '" data-st="rejected"' + ovDis + '>标为失败</button>';
+        }
+        var acts = ovHtml ? ('<div class="wecom-rec-act">' + ovHtml + '</div>') : '';
+        var thread = Array.isArray(c.thread) ? c.thread : [];
+        var th = '';
+        if (thread.length) {
+          th = '<div class="wecom-rec-thread">';
+          thread.forEach(function (t) {
+            th += '<div class="wecom-rec-th">'
+              + '<span class="wecom-rec-th-meta">' + esc(t.time || '') + ' ' + esc(t.sender || '') + '</span>'
+              + '<div>' + esc(t.text || '') + '</div></div>';
+          });
+          if (c.replyText && !thread.some(function (t) { return (t.text || '') === c.replyText; })) {
+            th += '<div class="wecom-rec-th wecom-rec-th-reply">'
+              + '<span class="wecom-rec-th-meta">' + esc(c.replyTime || '') + ' ' + esc(c.replySender || '老师') + '</span>'
+              + '<div>' + esc(c.replyText) + '</div></div>';
+          }
+          th += '</div>';
+        }
+        var tid = wecomRecTid(c);
+        var hitCls = (q && tid && (tid === q || tid.indexOf(q) === 0)) ? ' hit' : '';
+        html += '<div class="wecom-rec-card' + hitCls + '" data-tid="' + escAttr(tid) + '" data-ask="' + escAttr(c.askMessageId || '') + '" data-reply="' + escAttr(c.replyMessageId || '') + '" data-ask-time="' + escAttr(c.askTime || '') + '" data-reply-time="' + escAttr(c.replyTime || '') + '">'
+          + '<div class="wecom-rec-hd"><span class="wecom-rec-id">' + esc(c.talentId || '无编号') + '</span>'
+          + '<span class="wecom-rec-st ' + escAttr(st) + '">' + esc(c.statusLabel || st) + '</span></div>'
+          + '<div class="wecom-rec-row">公司：' + esc(c.company || '—') + '</div>'
+          + '<div class="wecom-rec-row">区域：' + esc(c.region || '—') + '　计划：' + esc(c.plan || '—') + '</div>'
+          + (c.askTime ? '<div class="wecom-rec-row">询问：' + esc(c.askTime) + ' ' + esc(c.askSender || '') + '</div>' : '')
+          + (c.replyText ? '<div class="wecom-rec-ev">老师：' + esc(c.replyText) + '</div>' : '')
+          + (c.evidence ? '<div class="wecom-rec-ev">依据：' + esc(c.evidence) + '</div>' : '')
+          + '<div class="wecom-rec-hint">点击查看对话</div>'
+          + th
+          + acts
+          + '</div>';
+      });
+      html += '</div>';
+    }
+    box.innerHTML = html;
+    wecomRecBindBar();
+    wecomRecBindSearch();
+    box.querySelectorAll('.wecom-rec-ov').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        wecomRecOverride(btn.getAttribute('data-id'), btn.getAttribute('data-st'));
+      });
+    });
+    box.querySelectorAll('.wecom-rec-card').forEach(function (card) {
+      card.addEventListener('click', function () {
+        wecomRecOpenCard(card);
+      });
+    });
+    var qIn = document.getElementById('wecomRecQ');
+    if (qIn && keepFocus) {
+      qIn.focus();
+      try { qIn.setSelectionRange(caret, caret); } catch (e1) {}
+    }
+    if (q && shown.length === 1) {
+      var hit = box.querySelector('.wecom-rec-card.hit');
+      if (hit && hit.scrollIntoView) hit.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  function wecomRecOpenCard(el) {
+    if (!el) return;
+    var open = el.classList.contains('open');
+    var box = wecomRecBox();
+    if (box) box.querySelectorAll('.wecom-rec-card.open').forEach(function (c) { c.classList.remove('open'); });
+    if (!open) el.classList.add('open');
+    var mid = el.getAttribute('data-reply') || el.getAttribute('data-ask') || '';
+    var time = el.getAttribute('data-reply-time') || el.getAttribute('data-ask-time') || '';
+    if (!wecomState.sessionId) return;
+    if (!mid && !time) {
+      say(false, '这条没有对应的聊天记录位置');
+      return;
+    }
+    wecomState.pendingLocate = {
+      sessionId: wecomState.sessionId,
+      sessionName: wecomState.sessionName,
+      messageId: mid,
+      time: time,
+      skipDates: true
+    };
+    wecomState.focusMid = mid;
+    wecomState.locateHold = true;
+    loadWecomMessages(false, { aroundId: mid, aroundTime: time, skipDates: true });
+  }
+  function wecomRecLoad(force) {
+    if (!wecomState.sessionId) return;
+    var sid = wecomState.sessionId;
+    if (!force && wecomRecCache.sessionId === sid && wecomRecCache.data) {
+      wecomRecRender(wecomRecCache.data);
+      return;
+    }
+    if (wecomRecCache.sessionId !== sid) {
+      wecomRecCache = { sessionId: '', data: null };
+      wecomRecQuery = '';
+    }
+    wecomRecEnsureShell();
+    var body = document.getElementById('wecomRecBody');
+    if (body) body.innerHTML = '<div class="wecom-empty">加载中…</div>';
+    wecomRecTimedJson('/api/wecom/recommend?session_id=' + encodeURIComponent(sid), 6000)
+      .then(function (j) {
+        if (sid !== wecomState.sessionId) return;
+        wecomRecCache = { sessionId: sid, data: j };
+        wecomRecRender(j);
+      })
+      .catch(function () {
+        if (sid !== wecomState.sessionId) return;
+        if (wecomRecCache.sessionId === sid && wecomRecCache.data) {
+          wecomRecRender(wecomRecCache.data);
+          return;
+        }
+        wecomRecRender({ cards: [], counts: {}, ran: false });
+      });
+  }
+  function wecomRecPhaseLabel(phase) {
+    var m = {
+      merging: '正在合并各电脑聊天…',
+      scanning: '正在扫描消息…',
+      offer: '正在判定是否在问老师推人（等模型时进度会停一下）',
+      stance: '正在判定老师态度（等模型时进度会停一下）',
+      done: '扫描结束',
+      error: '扫描出错',
+      cancelled: '扫描中断'
+    };
+    return m[phase] || '正在扫描…';
+  }
+  function wecomRecPaintProgress(tip, p, sid) {
+    if (sid && sid !== wecomState.sessionId) return;
+    if (!wecomRecEnsureShell()) return;
+    var prog = document.getElementById('wecomRecProg');
+    if (!prog) return;
+    p = p || {};
+    var batch = Number(p.batch || 0);
+    var scanned = Number(p.scanned || 0);
+    var total = Number(p.total || 0);
+    var pct = batch > 0 ? Math.min(100, Math.round(scanned * 100 / batch)) : 0;
+    var phaseTip = wecomRecPhaseLabel(p.phase);
+    var num = batch > 0
+      ? ('本批 ' + batch + ' 条，已扫 ' + scanned + ' / ' + batch)
+      : (p.phase === 'merging' ? '正在拉取并合并聊天…' : tip);
+    var sub = '询问 ' + (p.offerCalls || 0) + '/' + (p.maxOffer || 25)
+      + ' · 态度 ' + (p.stanceCalls || 0) + '/' + (p.maxStance || 80);
+    if (total) sub += ' · 全群 ' + total + ' 条';
+    if (!document.getElementById('wecomRecProgFill') || document.getElementById('wecomRecProgFill').parentNode.parentNode !== prog) {
+      prog.innerHTML = ''
+        + '<div class="wecom-rec-prog-tip" id="wecomRecProgTip"></div>'
+        + '<div class="wecom-rec-prog-num" id="wecomRecProgNum"></div>'
+        + '<div class="wecom-rec-prog-track"><div class="wecom-rec-prog-fill" id="wecomRecProgFill"></div></div>'
+        + '<div class="wecom-rec-prog-sub" id="wecomRecProgSub"></div>';
+    }
+    prog.hidden = false;
+    var tipEl = document.getElementById('wecomRecProgTip');
+    var numEl = document.getElementById('wecomRecProgNum');
+    var fillEl = document.getElementById('wecomRecProgFill');
+    var subEl = document.getElementById('wecomRecProgSub');
+    if (tipEl) tipEl.textContent = phaseTip;
+    if (numEl) numEl.textContent = num;
+    if (fillEl) fillEl.style.width = pct + '%';
+    if (subEl) subEl.textContent = sub;
+  }
+  function wecomRecWatch(sid, tip) {
+    var gen = ++wecomRecScanGen;
+    wecomRecSetBtnBusy(true);
+    wecomRecPaintProgress(tip, { phase: 'merging', batch: 0, scanned: 0 }, sid);
+    wecomRecLoad(false);
+    var pollTimer = setInterval(tick, 1000);
+    var inflight = null;
+    var fallbackOnce = false;
+    var sawRunning = false;
+    function stop() {
+      clearInterval(pollTimer);
+      if (inflight) { try { inflight.abort(); } catch (e1) {} inflight = null; }
+    }
+    function idle() {
+      wecomRecSetBtnBusy(false);
+      wecomRecHideProgress();
+      wecomRecLoad(true);
+    }
+    function tick() {
+      if (gen !== wecomRecScanGen || sid !== wecomState.sessionId) {
+        stop();
+        return;
+      }
+      if (inflight) return;
+      var ctrl = new AbortController();
+      inflight = ctrl;
+      var timer = setTimeout(function () { try { ctrl.abort(); } catch (e2) {} }, 4000);
+      fetch('/api/wecom/recommend-scan/progress?session_id=' + encodeURIComponent(sid), { credentials: 'same-origin', signal: ctrl.signal })
+        .then(function (r) { return r.json(); })
+        .then(function (p) {
+          if (gen !== wecomRecScanGen) return;
+          if (p && p.running) {
+            sawRunning = true;
+            wecomRecPaintProgress(tip, p, sid);
+            return;
+          }
+          if (p && p.done && !p.running) {
+            stop();
+            if (sawRunning) wecomRecFinish(sid, gen, p);
+            else idle();
+            return;
+          }
+          if (p && !p.running) {
+            stop();
+            idle();
+          }
+        })
+        .catch(function () {
+          if (gen !== wecomRecScanGen || sid !== wecomState.sessionId) return;
+          wecomRecPaintProgress('本群任务进度暂时读不到，仍可能在合并或扫描…', { phase: 'merging', batch: 0, scanned: 0 }, sid);
+          if (!fallbackOnce) {
+            fallbackOnce = true;
+            wecomRecLoad(true);
+          }
+        })
+        .finally(function () {
+          clearTimeout(timer);
+          if (inflight === ctrl) inflight = null;
+        });
+    }
+    tick();
+  }
+  function wecomRecFinish(sid, gen, p) {
+    if (gen !== wecomRecScanGen || sid !== wecomState.sessionId) return;
+    wecomRecSetBtnBusy(false);
+    wecomRecHideProgress();
+    if (p && (p.phase === 'error' || p.phase === 'cancelled')) {
+      say(false, (p.error && String(p.error)) || (p.phase === 'cancelled' ? '扫描中断' : '扫描出错'));
+      wecomRecLoad(true);
+      return;
+    }
+    wecomRecLoad(true);
+    var extra = '';
+    if (p && p.created) extra += '，新建 ' + p.created + ' 张';
+    if (p && p.full) extra += '（全量）';
+    if (p && p.capped) extra += '，次数达上限可再点扫新消息';
+    var sc = (p && p.scanned) || 0;
+    var tot = (p && (p.batch || p.total)) || 0;
+    if (sc || tot) extra += '，本批扫了 ' + sc + (tot ? (' / ' + tot) : '') + ' 条';
+    say(true, '扫描结束' + extra);
+  }
+  function wecomRecScan(full) {
+    if (!wecomState.sessionId) { say(false, '请先打开一个群聊'); return; }
+    var sid = wecomState.sessionId;
+    var tip = full ? '正在全量扫描本群聊天，判断是否在问老师推人…' : '正在从上次断点扫新消息…';
+    wecomRecPaintProgress(tip, { phase: 'merging', batch: 0, scanned: 0 }, sid);
+    wecomRecSetBtnBusy(true);
+    wecomRecLoad(false);
+    fetch('/api/wecom/recommend-scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ session_id: sid, full: !!full })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (x) {
+        if (sid !== wecomState.sessionId) return;
+        if (!x.ok) {
+          wecomRecSetBtnBusy(false);
+          wecomRecHideProgress();
+          say(false, (x.j && x.j.detail) || '扫描失败');
+          return;
+        }
+        if (x.j && x.j.busy) say(true, '本群已在扫描，接着看进度');
+        wecomRecWatch(sid, tip);
+      }).catch(function (e) {
+        if (sid !== wecomState.sessionId) return;
+        wecomRecSetBtnBusy(false);
+        wecomRecLoad(true);
+        say(false, e.message || '扫描失败');
+      });
+  }
+  function wecomRecOverride(cardId, status) {
+    if (!wecomState.sessionId || !cardId) return;
+    fetch('/api/wecom/recommend/override', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: wecomState.sessionId,
+        card_id: cardId,
+        status: status,
+        note: '人工改判'
+      })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (x) {
+        if (!x.ok) { say(false, (x.j && x.j.detail) || '改判失败'); return; }
+        wecomRecCache = { sessionId: wecomState.sessionId, data: x.j };
+        wecomRecRender(x.j);
+        say(true, '已改判');
+      }).catch(function (e) { say(false, e.message || '改判失败'); });
+  }
+  function wecomRecExport() {
+    var sid = wecomState.sessionId;
+    if (!sid) { say(false, '请先打开一个群聊'); return; }
+    fetch('/api/wecom/recommend/export?session_id=' + encodeURIComponent(sid), { credentials: 'same-origin' })
+      .then(function (r) {
+        if (!r.ok) {
+          return r.json().then(function (j) { throw new Error((j && j.detail) || '导出失败'); });
+        }
+        return r.blob();
+      })
+      .then(function (blob) {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = '推荐人才.xlsx';
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1500);
+        say(true, '已导出');
+      }).catch(function (e) { say(false, e.message || '导出失败'); });
+  }
+
   (function bindWecomUi() {
     var gq = document.getElementById('wecomGroupQ');
     if (gq) gq.addEventListener('input', function () {
@@ -5040,6 +5699,13 @@
       wecomRailOpen('files');
       if (wecomState.sessionId) wecomFileLoad();
     });
+    var railTabRec = document.getElementById('wecomRailTabRec');
+    if (railTabRec) railTabRec.addEventListener('click', function () {
+      wecomRailOpen('rec');
+      if (wecomState.sessionId) wecomRecFollowOrLoad();
+    });
+    var recBtn = document.getElementById('wecomRecBtn');
+    if (recBtn) recBtn.addEventListener('click', wecomRecToggle);
     var splitBtn = document.getElementById('wecomSplitBtn');
     if (splitBtn) splitBtn.addEventListener('click', wecomSplitOpen);
     var intentPageBtn = document.getElementById('wecomIntentPageBtn');
@@ -5050,6 +5716,9 @@
 
   global.wecomSessionTitle = wecomSessionTitle;
   global.loadWecomBoard = loadWecomBoard;
+  global.wecomLocateBusy = function () {
+    return !!(wecomState.pendingLocate || wecomState.locateHold);
+  };
   global.wecomReloadSessions = loadWecomSessions;
   global.wecomToggleWatch = wecomToggleWatch;
   global.wecomGroupWatched = wecomGroupWatched;

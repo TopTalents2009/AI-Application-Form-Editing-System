@@ -248,19 +248,19 @@ def classify(sender: str, platform: str = "wecom", data: dict | None = None) -> 
     sender = clean_sender(sender)
     if isinstance(data, dict):
         data = normalize_party(data)
-    if is_reaching(sender, data):
-        return {
-            "party": "甲方",
-            "reason": "个人微信 reaching 视为甲方",
-            "staffName": "",
-            "platform": platform,
-        }
     staff = match_staff(sender, data)
     if staff:
         return {
             "party": "乙方",
             "reason": "命中本公司人员名单或组内头衔",
             "staffName": staff,
+            "platform": platform,
+        }
+    if is_reaching(sender, data):
+        return {
+            "party": "甲方",
+            "reason": "个人微信 reaching 视为甲方",
+            "staffName": "",
             "platform": platform,
         }
     if (platform or "wecom").lower() == "wechat":

@@ -1,11 +1,42 @@
 """企业微信聊天记录解析服务客户端（只读 /v1）。"""
 from __future__ import annotations
 import asyncio, json, re, time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from urllib.parse import quote, unquote, urlparse
 import httpx
 from .config import load_config, httpx_trust_env
 
 PREFIX = "/v1"
+
+# 推荐扫描的全量合并独占这一路，避免和聊天/进度抢默认线程池与 GIL。
+_FULL_MERGE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wecom-full-merge")
+_FULL_MERGE_LOCK: asyncio.Lock | None = None
+
+
+def _exclusive_lock() -> asyncio.Lock:
+    global _FULL_MERGE_LOCK
+    if _FULL_MERGE_LOCK is None:
+        _FULL_MERGE_LOCK = asyncio.Lock()
+    return _FULL_MERGE_LOCK
+
+
+async def _call_cpu(exclusive: bool, fn, /, *args, **kwargs):
+    """exclusive 时进全量合并单线程；其余仍走默认 to_thread。"""
+    if kwargs:
+        fn = partial(fn, *args, **kwargs)
+        args = ()
+    if exclusive:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_FULL_MERGE_POOL, fn, *args)
+    return await asyncio.to_thread(fn, *args)
+
+
+async def exclusive_full_merge(fn, /, *args):
+    """给测试用：推荐全量合并同一时刻只跑 fn 一次。"""
+    async with _exclusive_lock():
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_FULL_MERGE_POOL, fn, *args)
 
 
 class WecomError(Exception):
@@ -312,6 +343,9 @@ def _normalize_msg(m: dict) -> dict:
 _WS_COLLAPSE = re.compile(r"\s+")
 _MERGE_CACHE: dict[str, tuple] = {}
 _MERGE_CACHE_MAX = 16
+# 大群合并时定期让出 GIL，让 3777 还能回答进度/登录。
+_MERGE_YIELD_EVERY = 500
+_MERGE_YIELD_SEC = 0.003
 
 
 def _msg_day(t: object) -> str:
@@ -432,6 +466,7 @@ def merge_messages(batches: list, session_id: str = "") -> list:
     buckets: dict[tuple, dict] = {}
     order: list[tuple] = []
     cid = str(session_id or "")
+    n = 0
     for msgs, src in batches:
         if not isinstance(src, dict):
             continue
@@ -475,6 +510,9 @@ def merge_messages(batches: list, session_id: str = "") -> list:
             ot = str(row.get("time_text") or "")
             if nt and len(nt) > len(ot):
                 row["time_text"] = nt
+            n += 1
+            if n % _MERGE_YIELD_EVERY == 0:
+                time.sleep(_MERGE_YIELD_SEC)
     out = [buckets[k] for k in order]
     out.sort(key=_msg_sort_key)
     return out
@@ -680,13 +718,67 @@ async def list_merged_messages(
     from_end: int = 0,
     around_id: str = "",
     around_time: str = "",
+    exclusive: bool = False,
+) -> dict:
+    around_id = str(around_id or "").strip()
+    around_time = str(around_time or "").strip()
+    use_slot = bool(exclusive and full and not around_id and not around_time)
+    if use_slot:
+        async with _exclusive_lock():
+            return await _list_merged_messages_body(
+                session_id,
+                source_id=source_id,
+                start_date=start_date,
+                end_date=end_date,
+                offset=offset,
+                limit=limit,
+                tail=tail,
+                full=full,
+                from_end=from_end,
+                around_id=around_id,
+                around_time=around_time,
+                exclusive=True,
+            )
+    return await _list_merged_messages_body(
+        session_id,
+        source_id=source_id,
+        start_date=start_date,
+        end_date=end_date,
+        offset=offset,
+        limit=limit,
+        tail=tail,
+        full=full,
+        from_end=from_end,
+        around_id=around_id,
+        around_time=around_time,
+        exclusive=False,
+    )
+
+
+async def _list_merged_messages_body(
+    session_id: str,
+    *,
+    source_id: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    offset: int = 0,
+    limit: int = 80,
+    tail: bool = False,
+    full: bool = False,
+    from_end: int = 0,
+    around_id: str = "",
+    around_time: str = "",
+    exclusive: bool = False,
 ) -> dict:
     from . import wecom_local as L
     from .wecom_local import better_session_name
     cid = str(session_id or "").strip()
     if not cid:
         raise WecomError("BAD_REQUEST", "缺少 session_id")
-    srcs = (await list_sources()).get("items") or []
+    if exclusive and L.available():
+        srcs = list(await _call_cpu(True, L.list_sources) or [])
+    else:
+        srcs = (await list_sources()).get("items") or []
     want = str(source_id or "").strip()
     if want and want not in ("*", "all"):
         srcs = [s for s in srcs if str(s.get("id") or "") == want]
@@ -734,7 +826,8 @@ async def list_merged_messages(
         trunc = False
         try:
             if L.available() and L.has_source(sid):
-                msgs, trunc = await asyncio.to_thread(
+                msgs, trunc = await _call_cpu(
+                    exclusive,
                     L.read_window, sid, cid,
                     need=0 if (full or want_around) else per_src,
                     start_date=start_date, end_date=end_date,
@@ -768,7 +861,7 @@ async def list_merged_messages(
                 name = str((m or {}).get("session_name") or (m or {}).get("display_name") or "").strip()
                 if name:
                     display = better_session_name(display, name)
-    merged = merge_messages(nonempty, cid)
+    merged = await _call_cpu(exclusive, merge_messages, nonempty, cid)
     have = [r for r in replicas if int(r.get("msg_count") or 0) > 0]
     if full:
         around_idx = find_message_index(merged, around_id, around_time) if want_around else -1
@@ -858,6 +951,30 @@ async def list_merged_messages(
         "hasNewer": off > 0,
         "fromEnd": 0,
     }
+
+
+def is_local_copy(raw: dict | None) -> bool:
+    """本机解析源：source_id/kind 为 local，或标签是「本机」。"""
+    if not isinstance(raw, dict):
+        return False
+    sid = str(raw.get("source_id") or raw.get("id") or "").strip()
+    kind = str(raw.get("kind") or "").strip()
+    label = str(raw.get("source_label") or raw.get("label") or "").strip()
+    return sid == "local" or kind == "local" or label == "本机"
+
+
+def cache_miss_detail(names: list | str = "") -> str:
+    """会话副本存在，但这些电脑都没有打开过该文件、因此没有缓存。"""
+    if isinstance(names, str):
+        who = names.strip()
+    else:
+        who = "、".join(str(n).strip() for n in (names or []) if str(n).strip())
+    who = who or "各电脑"
+    return (
+        who
+        + " 有该会话记录，但没有该文件的缓存。"
+        "请先在对应电脑的企业微信里打开过此文件，再下载。"
+    )
 
 
 def merge_copy_peers(copies: list | None, peers: list | None) -> list:
@@ -961,8 +1078,10 @@ async def fetch_attachment_any(copies: list, *, wait_s: float = 50.0) -> dict:
         if not sid or mid <= 0 or (sid, mid) in seen:
             continue
         seen.add((sid, mid))
-        jobs.append((sid, mid, cid, str(raw.get("source_label") or source_label({"id": sid, "kind": raw.get("kind")}))))
-    jobs.sort(key=lambda j: (0 if j[0] == "local" or str(j[3]) == "本机" else 1, j[0], j[1]))
+        kind = str(raw.get("kind") or "")
+        label = str(raw.get("source_label") or source_label({"id": sid, "kind": kind}))
+        jobs.append((sid, mid, cid, label, kind))
+    jobs.sort(key=lambda j: (0 if is_local_copy({"source_id": j[0], "source_label": j[3], "kind": j[4]}) else 1, j[0], j[1]))
     uniq = []
     seen_src = set()
     for j in jobs:
@@ -988,7 +1107,7 @@ async def fetch_attachment_any(copies: list, *, wait_s: float = 50.0) -> dict:
     tried_all: list = []
     missing_all: list = []
     pending: list = []
-    for sid, mid, cid, label in jobs:
+    for sid, mid, cid, label, *_rest in jobs:
         got = await one(sid, mid, cid, label)
         row = _pack_try(got)
         tried_all.append(row)
@@ -1034,11 +1153,10 @@ async def fetch_attachment_any(copies: list, *, wait_s: float = 50.0) -> dict:
                 "filename": "",
             }
 
-    names = "、".join(missing_all) or "各电脑"
     return {
         "kind": "missing",
         "status": 404,
-        "detail": names + " 均未缓存该文件（需在对应电脑的企业微信中打开过）",
+        "detail": cache_miss_detail(missing_all),
         "tried": tried_all,
         "filename": "",
     }

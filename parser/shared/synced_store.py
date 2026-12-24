@@ -23,13 +23,23 @@ def source_id_for(computer_name: str, account_id: str = "") -> str:
 
 
 def find_source_id(computer_name: str = "", account_id: str = "", host: str = "") -> str:
-    """Reuse an existing synced folder when the agent has no account_id yet."""
+    """Reuse the same synced folder after a PC rename when account or IP still matches."""
     account_id = str(account_id or "").strip()
     computer_name = (computer_name or "").strip()
     host = (host or "").strip()
+    sources = list_sources()
     if account_id:
-        return source_id_for(computer_name, account_id)
-    for src in list_sources():
+        same_acc = [s for s in sources if str(s.get("account_id") or "").strip() == account_id]
+        if same_acc:
+            for s in same_acc:
+                if computer_name and (s.get("computer_name") or "") == computer_name:
+                    return s["id"]
+            same_acc.sort(
+                key=lambda s: (int(s.get("session_count") or 0), s.get("last_sync") or ""),
+                reverse=True,
+            )
+            return same_acc[0]["id"]
+    for src in sources:
         if computer_name and (src.get("computer_name") or "") == computer_name:
             return src["id"]
         if host and (src.get("host") or "") == host:
@@ -158,7 +168,7 @@ def save_ingest(payload: dict) -> dict:
         or payload.get("display_name")
         or ""
     ).strip()
-    source_id = payload.get("source_id") or source_id_for(computer_name, account_id)
+    source_id = payload.get("source_id") or find_source_id(computer_name, account_id, str(payload.get("host") or ""))
     source_id = _safe_id(source_id)
     folder = _source_dir(source_id)
     os.makedirs(folder, exist_ok=True)

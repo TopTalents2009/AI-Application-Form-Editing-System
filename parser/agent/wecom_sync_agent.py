@@ -50,7 +50,14 @@ if not os.path.isdir(TOOLS_DIR):
     TOOLS_DIR = os.path.join(BUNDLE_DIR, "wechat-decrypt")
 
 
-DEFAULT_SERVER_URL = "http://192.168.2.25:8767"
+DEFAULT_SERVER_URL = "http://192.168.2.31:8767"
+_STALE_SERVER_URLS = (
+    "http://127.0.0.1:8767",
+    "http://localhost:8767",
+    "http://192.168.2.25:8767",
+    "http://192.168.2.22:8767",
+    "http://192.168.2.42:8767",
+)
 AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000
 HEARTBEAT_INTERVAL_MS = 5 * 1000
 MAX_FILE_BYTES = 80 * 1024 * 1024
@@ -211,11 +218,13 @@ def _load_settings() -> dict:
                 data.update(json.load(f))
         except (OSError, json.JSONDecodeError):
             pass
-    if not str(data.get("server_url") or "").strip():
-        data["server_url"] = DEFAULT_SERVER_URL
-    # 远端 exe 连 127.0.0.1 会连到自己，自动改成服务器地址。
-    if data["server_url"].rstrip("/") in ("http://127.0.0.1:8767", "http://localhost:8767"):
-        data["server_url"] = DEFAULT_SERVER_URL
+    raw_url = str(data.get("server_url") or "").strip()
+    data["server_url"] = _canonical_server_url(raw_url)
+    if data["server_url"] != raw_url:
+        try:
+            _save_settings(data)
+        except OSError:
+            pass
     if "auto_sync" not in data:
         data["auto_sync"] = True
     name = str(data.get("operator_name") or "").strip()
@@ -232,6 +241,14 @@ def looks_like_real_name(name: str) -> bool:
     if win_user and text.lower() == win_user.lower():
         return False
     return True
+
+
+def _canonical_server_url(url: str) -> str:
+    """本机回环和已作废的旧分析机地址，一律改到当前服务器。"""
+    s = str(url or "").strip().rstrip("/")
+    if not s or s in _STALE_SERVER_URLS:
+        return DEFAULT_SERVER_URL
+    return str(url or "").strip()
 
 
 def _save_settings(data: dict) -> None:
@@ -305,6 +322,67 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _process_image(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    try:
+        out = _run_hidden(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"])
+    except OSError:
+        return ""
+    lines = [ln for ln in (out.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    parts = [p.strip().strip('"') for p in lines[0].split(",")]
+    return parts[0] if parts else ""
+
+
+def _agent_image_name(image: str) -> bool:
+    """WeComSyncAgent.exe and WeComSyncAgent-2026.11.04.2.exe both count."""
+    name = os.path.basename(str(image or "")).strip().lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return "wecomsyncagent" in name
+
+
+def _other_agent_pids() -> list:
+    me = os.getpid()
+    try:
+        out = _run_hidden(["tasklist", "/FO", "CSV", "/NH"])
+    except OSError:
+        return []
+    pids = []
+    for line in (out.stdout or "").splitlines():
+        parts = [p.strip().strip('"') for p in line.split(",")]
+        if len(parts) < 2 or not _agent_image_name(parts[0]):
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        if pid != me:
+            pids.append(pid)
+    return pids
+
+
+def takeover_other_agents() -> None:
+    """双击新包时结束旧助手，避免「已有实例」导致新窗口不出现。"""
+    for pid in _other_agent_pids():
+        try:
+            _run_hidden(["taskkill", "/PID", str(pid), "/F"])
+        except OSError:
+            pass
+    try:
+        if os.path.isfile(LOCK_FILE):
+            os.remove(LOCK_FILE)
+    except OSError:
+        pass
+    try:
+        if os.path.isfile(SHOW_FLAG):
+            os.remove(SHOW_FLAG)
+    except OSError:
+        pass
+
+
 def request_existing_instance_to_show() -> bool:
     if not os.path.isfile(LOCK_FILE):
         return False
@@ -314,6 +392,8 @@ def request_existing_instance_to_show() -> bool:
     except (OSError, ValueError):
         return False
     if not _pid_alive(pid):
+        return False
+    if not _agent_image_name(_process_image(pid)):
         return False
     os.makedirs(WORK_DIR, exist_ok=True)
     with open(SHOW_FLAG, "w", encoding="utf-8") as f:
@@ -877,12 +957,12 @@ $plan = Get-Content -LiteralPath $planPath -Raw | ConvertFrom-Json
 $waitPid = [int]$plan.pid
 Write-Log "stopping $waitPid"
 Stop-Process -Id $waitPid -Force -ErrorAction SilentlyContinue
-Get-Process WeComSyncAgent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process | Where-Object { $_.ProcessName -like '*WeComSyncAgent*' } | Stop-Process -Force -ErrorAction SilentlyContinue
 for ($i = 0; $i -lt 40; $i++) {
-  $left = @(Get-Process WeComSyncAgent -ErrorAction SilentlyContinue)
+  $left = @(Get-Process | Where-Object { $_.ProcessName -like '*WeComSyncAgent*' })
   if ($left.Count -eq 0) { break }
   Start-Sleep -Milliseconds 250
-  Get-Process WeComSyncAgent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Get-Process | Where-Object { $_.ProcessName -like '*WeComSyncAgent*' } | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 $copied = $false
 for ($i = 0; $i -lt 40; $i++) {
@@ -1148,7 +1228,8 @@ def _message_record(row: dict, conversation_id: str, users: dict, room_nicks: di
     )
     if len(text) > 4000:
         text = text[:4000]
-    return {
+    extra = str(row.get("extra_content") or row.get("local_extra_content") or "")[:2000]
+    rec = {
         "time_text": dt.strftime("%Y-%m-%d %H:%M") if dt else "",
         "hour": dt.hour if dt else None,
         "sender": sender,
@@ -1161,6 +1242,9 @@ def _message_record(row: dict, conversation_id: str, users: dict, room_nicks: di
         "attachment_name": attachment_name,
         "media_url": media_url,
     }
+    if extra:
+        rec["extra_content"] = extra
+    return rec
 
 
 def export_incremental(conversation_ids, users: dict, room_nicks: dict = None, cursors: dict = None):
@@ -1391,6 +1475,11 @@ class AgentApp:
         self._hidden = bool(start_hidden)
         if self._hidden:
             self.root.withdraw()
+        if is_frozen() and self.settings.get("setup_done"):
+            try:
+                enable_autostart()
+            except Exception:
+                pass
 
         pad = {"padx": 12, "pady": 6}
         frm = ttk.Frame(root)
@@ -2218,11 +2307,15 @@ class AgentApp:
 
 
 def main():
+    if is_frozen():
+        takeover_other_agents()
     if request_existing_instance_to_show():
         return
     if not acquire_instance_lock():
-        request_existing_instance_to_show()
-        return
+        takeover_other_agents()
+        if not acquire_instance_lock():
+            request_existing_instance_to_show()
+            return
     background = "--background" in sys.argv
     root = tk.Tk()
     if background:

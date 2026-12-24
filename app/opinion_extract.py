@@ -1,4 +1,4 @@
-"""修改意见文件提取：Word / 文本 / Excel / 图片（Gemini 识字）/ 录音（Gemini 转写）。"""
+"""修改意见文件提取：Word / 文本 / Excel / 图片（Gemini 识字）/ PDF / 录音（Gemini 转写）。"""
 from __future__ import annotations
 import asyncio, base64, csv, io, os, re, shutil, tempfile
 from pathlib import Path
@@ -7,7 +7,7 @@ from .config import (
     SCRIPTS_DIR, PYEXE, LLM_CONNECT_TIMEOUT, compare_model_profiles,
     llm_api_base, httpx_trust_env,
 )
-from .llm import chat, LlmError
+from .llm import chat, LlmError, _is_connect_err, _is_read_err
 
 PYENV = dict(os.environ, PYTHONIOENCODING="utf-8")
 
@@ -16,7 +16,9 @@ TEXT_EXT = {".txt", ".md"}
 EXCEL_EXT = {".xlsx", ".xlsm", ".xls", ".csv"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".tif", ".tiff", ".bmp"}
 AUDIO_EXT = {".m4a", ".mp3", ".wav", ".aac", ".ogg", ".flac", ".amr", ".wma", ".webm"}
-ALLOWED_OPINION_EXT = WORD_EXT | TEXT_EXT | EXCEL_EXT | IMAGE_EXT | AUDIO_EXT
+PDF_EXT = {".pdf"}
+ALLOWED_OPINION_EXT = WORD_EXT | TEXT_EXT | EXCEL_EXT | IMAGE_EXT | AUDIO_EXT | PDF_EXT
+OPINION_EXT_HINT = "Word / Excel / 图片 / PDF / 录音 / txt / md"
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_AUDIO_BYTES = 50 * 1024 * 1024
@@ -24,6 +26,7 @@ AUDIO_INLINE_SOFT = 12 * 1024 * 1024
 OCR_TIMEOUT_S = 300.0
 AUDIO_TIMEOUT_S = 900.0
 OCR_PAGE_RETRIES = 3
+AUDIO_CONNECT_RETRIES = 6
 
 _MIME = {
     ".jpg": "image/jpeg",
@@ -481,6 +484,7 @@ def _payload_shape_retryable(msg: str) -> bool:
         "input_audio", "audio_url", "unexpected", "未识别", "不支持", "无法解析",
         "too large", "too long", "payload", "entity", "maximum",
         "无法连接", "connecterror", "connecttimeout", "proxyerror",
+        "读流中断", "readerror", "remoteprotocolerror",
     )
     return any(k in s for k in keys)
 
@@ -547,7 +551,7 @@ async def _chat_transcribe_variants(
                 json_mode=False,
                 timeout_s=timeout_s,
                 model=gem.get("id"),
-                retries=3,
+                retries=5,
                 apply_profile_timeout=False,
             )
             text = _clean_transcript(str((r or {}).get("content") or ""))
@@ -611,47 +615,78 @@ async def transcribe_audio_bytes(
     else:
         send_mime, send_name = _gateway_send_spec(mime, name)
         queue.append((data, send_mime, send_name))
-    for send_data, send_mime, send_name in queue:
-        try:
-            text, err = await _chat_transcribe_variants(
-                prompt, send_data, send_mime, send_name, gem, effective_timeout,
-            )
-            if text:
-                return text
-            last_err = err
-        except LlmError as e:
-            last_err = e
-            if not _payload_shape_retryable(str(e)):
-                break
-    if all(m != "audio/mpeg" for _d, m, _n in queue):
-        packed = _ffmpeg_to_mp3(data, name)
-        if packed:
-            send_data, send_mime, send_name = packed
+
+    async def _once() -> str:
+        nonlocal last_err
+        for send_data, send_mime, send_name in queue:
             try:
                 text, err = await _chat_transcribe_variants(
                     prompt, send_data, send_mime, send_name, gem, effective_timeout,
                 )
                 if text:
                     return text
-                last_err = err or last_err
-                send_for_whisper = packed
+                last_err = err
             except LlmError as e:
                 last_err = e
-                send_for_whisper = packed
+                if not _payload_shape_retryable(str(e)):
+                    break
+        if all(m != "audio/mpeg" for _d, m, _n in queue):
+            packed2 = _ffmpeg_to_mp3(data, name)
+            if packed2:
+                send_data, send_mime, send_name = packed2
+                try:
+                    text, err = await _chat_transcribe_variants(
+                        prompt, send_data, send_mime, send_name, gem, effective_timeout,
+                    )
+                    if text:
+                        return text
+                    last_err = err or last_err
+                    send_for_whisper = packed2
+                except LlmError as e:
+                    last_err = e
+                    send_for_whisper = packed2
+            else:
+                send_for_whisper = (data, mime, name)
         else:
-            send_for_whisper = (data, mime, name)
-    else:
-        send_for_whisper = queue[0]
-    try:
-        text = await _transcribe_whisper_endpoint(
-            send_for_whisper[0], send_for_whisper[1], send_for_whisper[2], gem, effective_timeout,
-        )
-        text = _clean_transcript(text)
-        if _transcript_usable(text):
-            return text
-    except Exception as e:
-        if last_err is None:
+            send_for_whisper = queue[0]
+        try:
+            text = await _transcribe_whisper_endpoint(
+                send_for_whisper[0], send_for_whisper[1], send_for_whisper[2], gem, effective_timeout,
+            )
+            text = _clean_transcript(text)
+            if _transcript_usable(text):
+                return text
+        except Exception as e:
+            if last_err is None:
+                last_err = e
+            if not (_is_connect_err(e) or _is_read_err(e) or _payload_shape_retryable(str(e))):
+                raise
+        return ""
+
+    for attempt in range(1, AUDIO_CONNECT_RETRIES + 1):
+        try:
+            text = await _once()
+            if text:
+                return text
+        except LlmError as e:
             last_err = e
+            if not (_is_connect_err(e) or _is_read_err(e) or _payload_shape_retryable(str(e))):
+                break
+        except Exception as e:
+            last_err = e
+            if not (_is_connect_err(e) or _is_read_err(e) or "无法连接" in str(e) or "ConnectError" in str(e) or "读流中断" in str(e)):
+                break
+        err_s = str(last_err or "")
+        connectish = bool(
+            last_err is not None and (
+                _is_connect_err(last_err) or _is_read_err(last_err)
+                or "无法连接" in err_s or "ConnectError" in err_s or "读流中断" in err_s
+            )
+        )
+        if not connectish:
+            break
+        if attempt < AUDIO_CONNECT_RETRIES:
+            await asyncio.sleep(5 * min(attempt, 3))
     msg = str(last_err or "未得到转写结果")[:240]
     raise ValueError("Gemini 转写失败（" + name + "）：" + msg)
 
@@ -703,7 +738,7 @@ async def _word_to_txt(src: Path, dst: Path) -> None:
         raise ValueError("Word 提取结果为空：" + src.name)
 
 
-async def ensure_txt(src: Path, dst: Path) -> None:
+async def ensure_txt(src: Path, dst: Path, log_fn=None) -> None:
     """把意见/申报书源文件提取为 utf-8 txt。失败抛 ValueError。"""
     src, dst = Path(src), Path(dst)
     ext = src.suffix.lower()
@@ -725,5 +760,9 @@ async def ensure_txt(src: Path, dst: Path) -> None:
         return
     if ext in WORD_EXT:
         await _word_to_txt(src, dst)
+        return
+    if ext in PDF_EXT:
+        from .pdf_app import extract_opinion_pdf_to_text
+        await extract_opinion_pdf_to_text(src, dst, log_fn=log_fn)
         return
     raise ValueError("不支持的文件类型：" + src.name)
