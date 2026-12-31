@@ -39,6 +39,7 @@ __pycache__/
 venv/
 
 # local machine notes / credentials (do not publish)
+_STUDY.md
 MySQL连接信息.txt
 副高级职位.txt
 人才库外部只读-API使用说明.md

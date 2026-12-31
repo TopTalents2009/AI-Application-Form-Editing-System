@@ -548,6 +548,97 @@ def read_window(
         return rows, truncated
 
 
+def _message_id_of(m: dict) -> str:
+    if not isinstance(m, dict):
+        return ""
+    for k in ("message_id", "messageId", "msgid", "id"):
+        v = m.get(k)
+        if v not in (None, ""):
+            return str(v)
+    return ""
+
+
+def read_after_cursor(
+    source_id: str,
+    session_id: str,
+    cursor_id: str,
+    *,
+    start_date: str = "",
+    end_date: str = "",
+) -> tuple[list, bool]:
+    """从停点消息起读到文件尾（含停点）。本副本没有该停点则退回整段，供合并后再按停点切。"""
+    cursor_id = str(cursor_id or "").strip()
+    if not cursor_id:
+        return read_window(
+            source_id, session_id, need=0, start_date=start_date, end_date=end_date,
+        )
+    path = _msg_path(source_id, session_id)
+    if not path:
+        return [], False
+    start_date = str(start_date or "")[:10]
+    end_date = str(end_date or "")[:10]
+    fetch = 200
+    while True:
+        rows, truncated = _read_tail(path, fetch)
+        if start_date or end_date:
+            rows = _filter_dates(rows, start_date, end_date)
+        idx = -1
+        for i, m in enumerate(rows):
+            if _message_id_of(m) == cursor_id:
+                idx = i
+                break
+        if idx >= 0:
+            return rows[idx:], bool(truncated or idx > 0)
+        if not truncated:
+            return rows, False
+        nxt = fetch * 2
+        if nxt <= fetch or nxt > 2_000_000:
+            return read_window(
+                source_id, session_id, need=0, start_date=start_date, end_date=end_date,
+            )
+        fetch = nxt
+
+
+def lookup_message_filename(
+    session_id: str,
+    message_id,
+    *,
+    source_id: str = "",
+) -> str:
+    """按消息号找附件名。给合并子进程用，避免主服务整文件读。"""
+    cid = str(session_id or "").strip()
+    try:
+        want = int(message_id or 0)
+    except (TypeError, ValueError):
+        want = 0
+    if not cid or want <= 0:
+        return ""
+    sids = [str(source_id or "").strip()]
+    try:
+        extra = [str(s.get("id") or "") for s in (list_sources() or [])]
+    except Exception:
+        extra = []
+    seen = set()
+    for sid in sids + extra:
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        try:
+            rows, _older = read_window(sid, cid, need=0)
+        except Exception:
+            continue
+        for m in rows or []:
+            if not isinstance(m, dict):
+                continue
+            try:
+                if int(m.get("message_id") or 0) != want:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            return str(m.get("attachment_name") or m.get("filename") or m.get("cache_name") or "")
+    return ""
+
+
 def search_session(q: str, session_id: str, *, source_id: str = "", limit: int = 80) -> list:
     qn = str(q or "").strip().lower()
     if not qn or not session_id:

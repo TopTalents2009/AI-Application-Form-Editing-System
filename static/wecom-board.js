@@ -5189,7 +5189,7 @@
   }
   function wecomRecTimedJson(url, timeoutMs) {
     var ctrl = new AbortController();
-    var t = setTimeout(function () { try { ctrl.abort(); } catch (e0) {} }, timeoutMs || 4000);
+    var t = setTimeout(function () { try { ctrl.abort(); } catch (e0) {} }, timeoutMs || 10000);
     return fetch(url, { credentials: 'same-origin', signal: ctrl.signal })
       .then(function (r) { return r.json(); })
       .finally(function () { clearTimeout(t); });
@@ -5197,11 +5197,11 @@
   function wecomRecFollowOrLoad() {
     var sid = wecomState.sessionId;
     if (!sid) return;
-    wecomRecTimedJson('/api/wecom/recommend-scan/progress?session_id=' + encodeURIComponent(sid), 4000)
+    wecomRecTimedJson('/api/wecom/recommend-scan/progress?session_id=' + encodeURIComponent(sid), 10000)
       .then(function (p) {
         if (sid !== wecomState.sessionId) return;
         if (p && p.running) {
-          wecomRecWatch(sid, p.full ? '正在全量扫描本群聊天…' : '正在从上次断点扫新消息…');
+          wecomRecWatch(sid, p.full ? '正在全量扫描本群聊天…' : '正在从上次断点扫新消息…', p);
           return;
         }
         wecomRecSetBtnBusy(false);
@@ -5468,12 +5468,48 @@
     var total = Number(p.total || 0);
     var pct = batch > 0 ? Math.min(100, Math.round(scanned * 100 / batch)) : 0;
     var phaseTip = wecomRecPhaseLabel(p.phase);
-    var num = batch > 0
-      ? ('本批 ' + batch + ' 条，已扫 ' + scanned + ' / ' + batch)
-      : (p.phase === 'merging' ? '正在拉取并合并聊天…' : tip);
-    var sub = '询问 ' + (p.offerCalls || 0) + '/' + (p.maxOffer || 25)
-      + ' · 态度 ' + (p.stanceCalls || 0) + '/' + (p.maxStance || 80);
-    if (total) sub += ' · 全群 ' + total + ' 条';
+    var num;
+    var sub;
+    var merging = p.phase === 'merging';
+    if (merging) {
+      var rd = Number(p.mergeReplicaDone || 0);
+      var rt = Number(p.mergeReplicaTotal || 0);
+      var pulled = Number(p.mergePulled || 0);
+      var fused = Number(p.mergeFused || 0);
+      var ft = Number(p.mergeFusedTotal || 0);
+      var step = String(p.mergeStep || '');
+      var sec = Number(p.mergeElapsedSec || 0);
+      if (step === 'fuse' && ft > 0) {
+        pct = Math.min(100, Math.round(fused * 100 / ft));
+        num = '去重合并 ' + fused + ' / ' + ft + ' 条';
+      } else if (rt > 0) {
+        pct = Math.min(100, Math.round(rd * 100 / rt));
+        num = '电脑 ' + rd + ' / ' + rt;
+        if (pulled) num += '，已读 ' + pulled + ' 条';
+        if (p.mergeReplicaLabel) num += '（' + p.mergeReplicaLabel + '）';
+      } else if (step === 'wait') {
+        pct = 0;
+        var ahead = Number(p.mergeQueueAhead || 0);
+        if (p.mergeWaitKind === 'session') num = '本群正在合并，排队中…';
+        else if (ahead > 0) num = '其它群正在全量合并，前面还有 ' + ahead + ' 个';
+        else num = '等待其它群全量合并结束…';
+      } else {
+        pct = 0;
+        num = '正在拉取并合并聊天…';
+      }
+      var clock = sec >= 60
+        ? (Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒')
+        : (sec + ' 秒');
+      sub = p.mergeHint || (p.full ? '全量合并中，页面可刷新' : '正在合并停点后的新消息，页面可刷新');
+      if (sec) sub += ' · 已用时 ' + clock;
+    } else {
+      num = batch > 0
+        ? ('本批 ' + batch + ' 条，已扫 ' + scanned + ' / ' + batch)
+        : tip;
+      sub = '询问 ' + (p.offerCalls || 0) + '/' + (p.maxOffer || 25)
+        + ' · 态度 ' + (p.stanceCalls || 0) + '/' + (p.maxStance || 80);
+      if (total) sub += ' · 全群 ' + total + ' 条';
+    }
     if (!document.getElementById('wecomRecProgFill') || document.getElementById('wecomRecProgFill').parentNode.parentNode !== prog) {
       prog.innerHTML = ''
         + '<div class="wecom-rec-prog-tip" id="wecomRecProgTip"></div>'
@@ -5491,15 +5527,16 @@
     if (fillEl) fillEl.style.width = pct + '%';
     if (subEl) subEl.textContent = sub;
   }
-  function wecomRecWatch(sid, tip) {
+  function wecomRecWatch(sid, tip, seed) {
     var gen = ++wecomRecScanGen;
     wecomRecSetBtnBusy(true);
-    wecomRecPaintProgress(tip, { phase: 'merging', batch: 0, scanned: 0 }, sid);
+    var lastP = (seed && typeof seed === 'object') ? seed : { phase: 'merging', batch: 0, scanned: 0 };
+    wecomRecPaintProgress(tip, lastP, sid);
     wecomRecLoad(false);
     var pollTimer = setInterval(tick, 1000);
     var inflight = null;
     var fallbackOnce = false;
-    var sawRunning = false;
+    var sawRunning = !!(seed && seed.running);
     function stop() {
       clearInterval(pollTimer);
       if (inflight) { try { inflight.abort(); } catch (e1) {} inflight = null; }
@@ -5517,13 +5554,14 @@
       if (inflight) return;
       var ctrl = new AbortController();
       inflight = ctrl;
-      var timer = setTimeout(function () { try { ctrl.abort(); } catch (e2) {} }, 4000);
+      var timer = setTimeout(function () { try { ctrl.abort(); } catch (e2) {} }, 10000);
       fetch('/api/wecom/recommend-scan/progress?session_id=' + encodeURIComponent(sid), { credentials: 'same-origin', signal: ctrl.signal })
         .then(function (r) { return r.json(); })
         .then(function (p) {
           if (gen !== wecomRecScanGen) return;
           if (p && p.running) {
             sawRunning = true;
+            lastP = p;
             wecomRecPaintProgress(tip, p, sid);
             return;
           }
@@ -5540,7 +5578,11 @@
         })
         .catch(function () {
           if (gen !== wecomRecScanGen || sid !== wecomState.sessionId) return;
-          wecomRecPaintProgress('本群任务进度暂时读不到，仍可能在合并或扫描…', { phase: 'merging', batch: 0, scanned: 0 }, sid);
+          if (lastP && (Number(lastP.mergeReplicaDone || 0) || Number(lastP.mergePulled || 0) || Number(lastP.mergeFused || 0) || lastP.mergeStep)) {
+            wecomRecPaintProgress(tip, lastP, sid);
+          } else {
+            wecomRecPaintProgress('本群任务进度暂时读不到，仍可能在合并或扫描…', lastP || { phase: 'merging', batch: 0, scanned: 0 }, sid);
+          }
           if (!fallbackOnce) {
             fallbackOnce = true;
             wecomRecLoad(true);
@@ -5594,7 +5636,7 @@
           return;
         }
         if (x.j && x.j.busy) say(true, '本群已在扫描，接着看进度');
-        wecomRecWatch(sid, tip);
+        wecomRecWatch(sid, tip, x.j);
       }).catch(function (e) {
         if (sid !== wecomState.sessionId) return;
         wecomRecSetBtnBusy(false);

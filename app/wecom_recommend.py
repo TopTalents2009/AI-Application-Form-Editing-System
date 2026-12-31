@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+import time
 from datetime import datetime
 from typing import Callable
 
@@ -115,11 +116,18 @@ def get_scan_progress(session_id: str) -> dict:
         out = dict(_SCAN_PROGRESS.get(sid) or {})
     if sid:
         out["sessionId"] = sid
-    if scan_job_running(sid):
+    running = scan_job_running(sid)
+    if running:
         out["running"] = True
         out["done"] = False
         if not out.get("phase"):
             out["phase"] = "merging"
+    try:
+        started = float(out.get("mergeStartedAt") or 0)
+    except (TypeError, ValueError):
+        started = 0.0
+    if started > 0 and (running or out.get("phase") == "merging"):
+        out["mergeElapsedSec"] = max(0, int(time.time() - started))
     return out
 
 

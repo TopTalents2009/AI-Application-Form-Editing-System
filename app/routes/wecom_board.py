@@ -31,6 +31,8 @@ def _http(e: W.WecomError) -> HTTPException:
     status = e.status if e.status in (400, 401, 403, 404, 422) else 502
     if e.code == "NETWORK":
         status = 503
+    if e.code == "NO_LOCAL":
+        status = 503
     if e.code == "BAD_REQUEST":
         status = 400
     return HTTPException(status, e.message)
@@ -825,33 +827,11 @@ async def api_search(
         raise _http(e)
 
 
-def _lookup_message_filename(source_id: str, session_id: str, message_id: int) -> str:
-    from .. import wecom_local as L
-    if not L.available() or not session_id or int(message_id or 0) <= 0:
-        return ""
-    want = int(message_id)
-    sids = [str(source_id or "").strip()]
+async def _lookup_message_filename(source_id: str, session_id: str, message_id: int) -> str:
     try:
-        extra = [str(s.get("id") or "") for s in (L.list_sources() or [])]
-    except Exception:
-        extra = []
-    for sid in sids + extra:
-        if not sid:
-            continue
-        try:
-            rows, _older = L.read_window(sid, session_id, need=0)
-        except Exception:
-            continue
-        for m in rows or []:
-            if not isinstance(m, dict):
-                continue
-            try:
-                if int(m.get("message_id") or 0) != want:
-                    continue
-            except (TypeError, ValueError):
-                continue
-            return str(m.get("attachment_name") or m.get("filename") or m.get("cache_name") or "")
-    return ""
+        return await W.lookup_message_filename(source_id, session_id, message_id)
+    except W.WecomError:
+        return ""
 
 
 def _parse_message_ids(*vals) -> list[int]:
@@ -936,13 +916,13 @@ async def api_file(
         got = await W.stream_attachment(source_id, message_id, session_id)
     except W.WecomError as e:
         if inline:
-            hint = local_name or _lookup_message_filename(source_id, session_id, message_id)
+            hint = local_name or await _lookup_message_filename(source_id, session_id, message_id)
             hit = _local_shot_response(hint, source_id, message_id, extra_ids)
             if hit is not None:
                 return hit
         raise _http(e)
     if got.get("kind") in ("pending", "missing"):
-        hint = local_name or _lookup_message_filename(source_id, session_id, message_id)
+        hint = local_name or await _lookup_message_filename(source_id, session_id, message_id)
         hit = _local_shot_response(hint, source_id, message_id, extra_ids)
         if hit is not None:
             return hit
@@ -1002,7 +982,7 @@ async def api_local_image(
     hit = _local_shot_response(name, source_id, message_id, extra)
     if hit is None and session_id:
         for mid in _parse_message_ids(message_id, extra) or [0]:
-            hint = _lookup_message_filename(source_id, session_id, mid)
+            hint = await _lookup_message_filename(source_id, session_id, mid)
             if hint:
                 hit = _local_shot_response(hint, source_id, mid, extra)
                 if hit is not None:
@@ -1042,7 +1022,7 @@ async def api_preview_image(body: dict, request: Request):
     hit = _local_shot_response(name, source_id, message_id, extra)
     if hit is None and session_id:
         for mid in _parse_message_ids(message_id, extra) or [0]:
-            hint = _lookup_message_filename(source_id, session_id, mid)
+            hint = await _lookup_message_filename(source_id, session_id, mid)
             if hint:
                 hit = _local_shot_response(hint, source_id, mid, extra)
                 if hit is not None:
@@ -1574,15 +1554,43 @@ async def api_recommend_scan(body: dict, request: Request):
         sid, running=True, done=False, phase="merging",
         full=bool(full), batch=0, scanned=0, total=0,
         offerCalls=0, stanceCalls=0, created=0, error="",
+        mergeStep="start",
+        mergeHint="正在准备全量合并" if full else "正在准备合并停点后的新消息",
+        mergeStartedAt=time.time(),
+        mergeElapsedSec=0,
+        mergeQueueAhead=0,
+        mergeWaitKind="",
     )
 
     async def _run():
         work = list(msgs)
         try:
-            data = await W.list_merged_messages(sid, full=True, exclusive=True)
+            def _on_merge_progress(info):
+                from ..wecom_full_merge import scan_fields_from_progress
+                fields = scan_fields_from_progress(info)
+                fields["phase"] = "merging"
+                set_scan_progress(sid, **fields)
+
+            after_cursor = ""
+            if not full:
+                from ..wecom_recommend_store import load_session
+                after_cursor = str((load_session(sid) or {}).get("scan_cursor") or "").strip()
+            data = await W.list_merged_messages(
+                sid,
+                full=bool(full) or not after_cursor,
+                exclusive=True,
+                after_cursor=after_cursor,
+                on_progress=_on_merge_progress,
+            )
             got = data.get("items") or []
             if got:
                 work[:] = got
+        except asyncio.CancelledError:
+            set_scan_progress(
+                sid, running=False, done=True, phase="cancelled",
+                error="扫描中断",
+            )
+            raise
         except W.WecomError as e:
             if not work:
                 set_scan_progress(

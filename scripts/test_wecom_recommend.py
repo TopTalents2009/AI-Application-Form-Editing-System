@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import tempfile
 import time
@@ -148,6 +149,19 @@ def test_coarse_and_extract():
     amp = "打开链接 https://xx.com/a?foo=1&id=43338 看下"
     assert "43338" not in R.talent_ids_in(amp)
     assert "43338" in R.talent_ids_in("老师 43338 锁定一下 " + amp)
+    cdn = (
+        "https://imunion.weixin.qq.com/cgi-bin/tpdownloadmedia"
+        "?param=v1_abc8898def28563ghi694382jkl"
+    )
+    assert R.talent_ids_in(cdn) == []
+    assert "8898" not in R.talent_ids_in(cdn)
+    assert "28563" not in R.talent_ids_in(cdn)
+    assert "694382" not in R.talent_ids_in(cdn)
+    assert R._people_from_blob(cdn) == []
+    assert "13093" in R.talent_ids_in("W13093 可以同步报送 " + cdn)
+    http_plain = "http://xx.example/file?x=7413"
+    assert "7413" not in R.talent_ids_in(http_plain)
+    assert "7413" in R.talent_ids_in("7413这个你看下，链接 " + http_plain)
     cv = "50796 | 申请人是一位资深研究者。申请人已发表50篇学术论文，总引用次数超过1200次，H指数为19"
     assert "50796" in R.talent_ids_in(cv), R.talent_ids_in(cv)
     assert "1200" not in R.talent_ids_in(cv), R.talent_ids_in(cv)
@@ -1085,10 +1099,18 @@ def test_scan_progress():
             assert "本群已在扫描" in js
             assert "wecom-rec-prog-fill" in (ROOT / "static" / "style.css").read_text(encoding="utf-8")
             idx = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
-            assert "wecom-board.js?v=py110" in idx
+            assert "wecom-board.js?v=py117" in idx
+            assert "mergeReplicaDone" in js
+            assert "去重合并" in js
+            assert "正在合并停点后的新消息" in js
+            assert "mergeWaitKind" in js
+            assert "lastP" in js.split("function wecomRecWatch")[1].split("function wecomRecFinish")[0]
+            watch = js.split("function wecomRecWatch")[1].split("function wecomRecFinish")[0]
+            assert "10000" in watch
+            assert "wecomRecWatch(sid, tip, x.j)" in js
             assert "st !== 'accepted'" in js
             assert "st !== 'rejected'" in js
-            assert "style.css?v=py140" in idx
+            assert "style.css?v=py142" in idx
             assert "p.phase === 'cancelled'" in js
             assert "p.error" in js
             assert "wecomRecBusy" in js
@@ -1103,6 +1125,7 @@ def test_scan_progress():
             watch = js.split("function wecomRecWatch")[1].split("function wecomRecFinish")[0]
             assert "function idle()" in watch
             assert "sawRunning" in watch
+            assert "function wecomRecWatch(sid, tip, seed)" in js
     print("scan progress ok")
 
 
@@ -1146,6 +1169,20 @@ def main():
     test_scan_http_accepts_immediately()
     test_exclusive_full_merge_serial_chat_free()
     test_merge_messages_yields_gil()
+    test_merge_messages_progress_callback()
+    test_exclusive_full_merge_sync_heartbeats()
+    test_full_merge_subprocess_loop_free()
+    test_after_cursor_keeps_cursor_and_newer()
+    test_page_merge_tail()
+    test_search_local_sync()
+    test_no_local_no_fallback()
+    test_lookup_filename_local_sync()
+    test_scan_merge_cancel_sets_cancelled()
+    test_after_cursor_not_blocked_by_other_full()
+    test_same_session_merge_serial()
+    test_merge_elapsed_from_started_at()
+    test_full_waiting_session_does_not_pin_global()
+    test_search_filename_not_blocked_by_other_full()
     print("all wecom_recommend tests ok")
 
 
@@ -1176,6 +1213,147 @@ def test_merge_messages_yields_gil():
     assert sleeps, "merge_messages must yield GIL"
     assert all(s == C._MERGE_YIELD_SEC for s in sleeps), sleeps
     print("merge_messages yields GIL ok")
+
+
+def test_merge_messages_progress_callback():
+    from app import wecom_client as C
+
+    src = {"id": "pc1", "operator_name": "A"}
+    msgs = [
+        {
+            "message_id": str(i + 1),
+            "sender": "顾问",
+            "time_text": "2026-03-01 10:00:00",
+            "text": "hello %d" % i,
+        }
+        for i in range(C._MERGE_YIELD_EVERY + 20)
+    ]
+    hits = []
+    got = C.merge_messages([(msgs, src)], "R:prog", on_progress=lambda p: hits.append(dict(p)))
+    assert len(got) == len(msgs), len(got)
+    assert hits, "merge_messages must report fuse progress"
+    assert hits[-1].get("fused") == len(msgs)
+    print("merge_messages progress callback ok")
+
+
+def _fake_synced_root(sid="R:tmerge"):
+    tmp = Path(tempfile.mkdtemp(prefix="wecom_fm_test_"))
+    safe = "R_" + str(sid).split(":", 1)[-1]
+    for pc, who in (("pcA", "Jia"), ("pcB", "Yi")):
+        (tmp / pc / "messages").mkdir(parents=True)
+        (tmp / pc / "meta.json").write_text(
+            json.dumps({"operator_name": who, "computer_name": pc}),
+            encoding="utf-8",
+        )
+        rows = [
+            {
+                "message_id": i + 1,
+                "sender": "顾问",
+                "time_text": "2026-03-01 10:00:0%d" % i,
+                "text": "hi %d" % i,
+                "session_name": "ce-qun",
+            }
+            for i in range(3)
+        ]
+        (tmp / pc / "messages" / (safe + ".json")).write_text(
+            json.dumps(rows, ensure_ascii=True), encoding="utf-8",
+        )
+    return tmp, sid
+
+
+def test_exclusive_full_merge_sync_heartbeats():
+    from app.wecom_full_merge import exclusive_full_merge_sync
+
+    tmp, sid = _fake_synced_root()
+    hits = []
+    got = exclusive_full_merge_sync(sid, on_progress=lambda p: hits.append(dict(p)), data_root=str(tmp))
+    assert got.get("count") == 3, got.get("count")
+    assert len(got.get("items") or []) == 3
+    steps = [h.get("step") for h in hits]
+    assert "pull" in steps, steps
+    assert "fuse" in steps or "done" in steps, steps
+    print("exclusive full merge sync heartbeats ok")
+
+
+def test_full_merge_subprocess_loop_free():
+    from app.wecom_full_merge import run_exclusive_full_merge_async
+
+    tmp, sid = _fake_synced_root("R:tsub")
+    hits = []
+
+    async def body():
+        async def merge():
+            return await run_exclusive_full_merge_async(
+                sid,
+                on_progress=lambda p: hits.append(dict(p)),
+                data_root=str(tmp),
+            )
+
+        async def ping():
+            delays = []
+            for _ in range(8):
+                t0 = time.time()
+                await asyncio.sleep(0.02)
+                delays.append(time.time() - t0)
+            return delays
+
+        return await asyncio.gather(merge(), ping())
+
+    data, delays = asyncio.run(body())
+    assert data.get("count") == 3, data
+    assert all(d < 0.2 for d in delays), delays
+    assert any((h.get("step") in ("pull", "fuse", "done", "sources")) for h in hits), hits[:3]
+    print("full merge subprocess loop free ok")
+
+
+def test_after_cursor_keeps_cursor_and_newer():
+    from app.wecom_full_merge import merge_local_sync
+
+    tmp, sid = _fake_synced_root("R:tcur")
+    got = merge_local_sync(sid, mode="after_cursor", after_cursor="2", data_root=str(tmp))
+    ids = [str(m.get("message_id")) for m in (got.get("items") or [])]
+    assert ids[0] == "2", ids
+    assert "1" not in ids, ids
+    assert "3" in ids, ids
+    print("after cursor keeps cursor and newer ok")
+
+
+def test_page_merge_tail():
+    from app.wecom_full_merge import merge_local_sync
+
+    tmp, sid = _fake_synced_root("R:tpage")
+    got = merge_local_sync(sid, mode="page", tail=True, limit=2, data_root=str(tmp))
+    ids = [str(m.get("message_id")) for m in (got.get("items") or [])]
+    assert ids == ["2", "3"], ids
+    assert got.get("hasEarlier") is True, got
+    print("page merge tail ok")
+
+
+def test_search_local_sync():
+    from app.wecom_full_merge import merge_local_sync
+
+    tmp, sid = _fake_synced_root("R:tsearch")
+    got = merge_local_sync(sid, mode="search", q="hi 1", limit=10, data_root=str(tmp))
+    assert got.get("count") >= 1, got
+    assert got.get("readMode") == "local", got
+    print("search local sync ok")
+
+
+def test_no_local_no_fallback():
+    from unittest.mock import patch
+    from app import wecom_client as W
+    from app import wecom_local as L
+
+    async def body():
+        with patch.object(L, "available", return_value=False):
+            try:
+                await W.list_merged_messages("R:none", full=True)
+            except W.WecomError as e:
+                return e.code
+            return "ok"
+
+    assert asyncio.run(body()) == "NO_LOCAL"
+    print("no local no fallback ok")
 
 
 def test_exclusive_full_merge_serial_chat_free():
@@ -1427,6 +1605,199 @@ def test_scan_http_accepts_immediately():
     finally:
         R.release_scan_job(sid_busy)
     print("scan http accepts immediately ok")
+
+
+def test_lookup_filename_local_sync():
+    from app.wecom_full_merge import merge_local_sync
+
+    tmp, sid = _fake_synced_root("R:tfname")
+    safe = "R_" + str(sid).split(":", 1)[-1]
+    pc = tmp / "pcA" / "messages" / (safe + ".json")
+    rows = json.loads(pc.read_text(encoding="utf-8"))
+    rows[1]["attachment_name"] = "shot-43338.png"
+    pc.write_text(json.dumps(rows, ensure_ascii=True), encoding="utf-8")
+    got = merge_local_sync(sid, mode="filename", message_id=2, data_root=str(tmp))
+    assert got.get("filename") == "shot-43338.png", got
+    print("lookup filename local sync ok")
+
+
+def test_after_cursor_not_blocked_by_other_full():
+    """扫新只占本群锁，不跟别的群全量挤一把。"""
+    from app import wecom_client as C
+
+    async def body():
+        C._bind_merge_locks()
+        full = C._exclusive_lock()
+        await full.acquire()
+        hits = []
+
+        async def spawn():
+            hits.append("ran")
+            return {"ok": True}
+
+        try:
+            t0 = time.time()
+            got = await C._run_with_merge_locks(
+                "after_cursor", "R:scan-new", lambda p: hits.append(p), spawn,
+            )
+            dt = time.time() - t0
+            return dt, hits, got
+        finally:
+            full.release()
+
+    dt, hits, got = asyncio.run(body())
+    assert got == {"ok": True}, got
+    assert "ran" in hits, hits
+    assert dt < 0.3, dt
+    print("after cursor not blocked by other full ok")
+
+
+def test_same_session_merge_serial():
+    """同一群合并串行。"""
+    from app import wecom_client as C
+
+    live = {"n": 0, "max": 0}
+
+    async def spawn():
+        live["n"] += 1
+        live["max"] = max(live["max"], live["n"])
+        await asyncio.sleep(0.05)
+        live["n"] -= 1
+        return 1
+
+    async def body():
+        C._bind_merge_locks()
+        await asyncio.gather(
+            C._run_with_merge_locks("after_cursor", "R:same", None, spawn),
+            C._run_with_merge_locks("page", "R:same", None, spawn),
+        )
+        return live["max"]
+
+    assert asyncio.run(body()) == 1
+    print("same session merge serial ok")
+
+
+def test_full_waiting_session_does_not_pin_global():
+    """本群扫新占着本群锁时，冲进来的全量在本群门口等，不空占全机锁。"""
+    from app import wecom_client as C
+
+    async def body():
+        C._bind_merge_locks()
+        sess = C._session_lock("R:suz")
+        await sess.acquire()
+        ran = []
+
+        async def spawn_suz():
+            ran.append("suz")
+            return "suz"
+
+        async def spawn_wj():
+            ran.append("wj")
+            return "wj"
+
+        t_suz = asyncio.create_task(
+            C._run_with_merge_locks("full", "R:suz", None, spawn_suz)
+        )
+        await asyncio.sleep(0.05)
+        got = await asyncio.wait_for(
+            C._run_with_merge_locks("full", "R:wj", None, spawn_wj),
+            timeout=1.0,
+        )
+        assert got == "wj"
+        assert "wj" in ran
+        assert "suz" not in ran
+        assert t_suz.done() is False
+        sess.release()
+        assert await asyncio.wait_for(t_suz, timeout=1.0) == "suz"
+        assert "suz" in ran
+
+    asyncio.run(body())
+    print("full waiting session does not pin global ok")
+
+
+def test_search_filename_not_blocked_by_other_full():
+    """搜索和查附件名只占本群锁，不跟别的群全量挤一把。"""
+    from app import wecom_client as C
+
+    src = (ROOT / "app" / "wecom_client.py").read_text(encoding="utf-8")
+    search_fn = src.split("async def search(")[1].split("async def lookup_message_filename")[0]
+    lookup_fn = src.split("async def lookup_message_filename")[1].split("def _filename_from_cd")[0]
+    assert "_run_with_merge_locks" in search_fn
+    assert "_exclusive_lock" not in search_fn
+    assert "_run_with_merge_locks" in lookup_fn
+    assert "_exclusive_lock" not in lookup_fn
+
+    async def body():
+        C._bind_merge_locks()
+        full = C._exclusive_lock()
+        await full.acquire()
+        hits = []
+
+        async def spawn():
+            hits.append("ran")
+            return {"ok": True}
+
+        try:
+            t0 = time.time()
+            a = await C._run_with_merge_locks("search", "R:q", None, spawn)
+            b = await C._run_with_merge_locks("filename", "R:q", None, spawn)
+            dt = time.time() - t0
+            return dt, hits, a, b
+        finally:
+            full.release()
+
+    dt, hits, a, b = asyncio.run(body())
+    assert a == {"ok": True} and b == {"ok": True}, (a, b)
+    assert hits == ["ran", "ran"], hits
+    assert dt < 0.3, dt
+    print("search filename not blocked by other full ok")
+
+
+def test_merge_elapsed_from_started_at():
+    """点按钮后的用时按 mergeStartedAt 往前走。"""
+    sid = "S:elapsed"
+    R.set_scan_progress(
+        sid, running=True, phase="merging",
+        mergeStartedAt=time.time() - 12, mergeElapsedSec=0,
+    )
+    p = R.get_scan_progress(sid)
+    assert p.get("mergeElapsedSec") >= 11, p
+    print("merge elapsed from started at ok")
+
+
+def test_scan_merge_cancel_sets_cancelled():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app import auth
+    from app import wecom_client as W
+
+    sid = "R:http-scan-cancel"
+    R.release_scan_job(sid)
+
+    def fake_user(token):
+        if token == "t-user":
+            return {"id": 2, "role": "user", "username": "bob", "status": "active"}
+        return None
+
+    async def boom_merge(session_id, **kwargs):
+        raise asyncio.CancelledError()
+
+    with patch.object(auth, "user_by_token", side_effect=fake_user), \
+            patch.object(W, "list_merged_messages", side_effect=boom_merge):
+        c = TestClient(app, raise_server_exceptions=False)
+        r = c.post(
+            "/api/wecom/recommend-scan",
+            json={"session_id": sid, "full": False},
+            headers={"Authorization": "Bearer t-user"},
+        )
+        assert r.status_code == 200, r.text
+        time.sleep(0.2)
+        p = R.get_scan_progress(sid)
+        assert p.get("phase") == "cancelled", p
+        assert p.get("running") is False, p
+        assert p.get("done") is True, p
+    R.release_scan_job(sid)
+    print("scan merge cancel sets cancelled ok")
 
 
 if __name__ == "__main__":

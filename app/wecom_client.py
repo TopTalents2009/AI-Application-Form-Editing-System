@@ -1,6 +1,6 @@
 """企业微信聊天记录解析服务客户端（只读 /v1）。"""
 from __future__ import annotations
-import asyncio, json, re, time
+import asyncio, json, re, time, threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from urllib.parse import quote, unquote, urlparse
@@ -12,13 +12,87 @@ PREFIX = "/v1"
 # 推荐扫描的全量合并独占这一路，避免和聊天/进度抢默认线程池与 GIL。
 _FULL_MERGE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wecom-full-merge")
 _FULL_MERGE_LOCK: asyncio.Lock | None = None
+_SESSION_LOCKS: dict[str, asyncio.Lock] = {}
+_LOCK_LOOP = None
+_full_wait_n = 0
+_CACHE_LOCK = threading.Lock()
+
+
+def _bind_merge_locks() -> None:
+    """事件循环一换就重建锁，避免测试里 asyncio.run 复用旧 loop 的 Lock。"""
+    global _FULL_MERGE_LOCK, _SESSION_LOCKS, _LOCK_LOOP, _full_wait_n
+    loop = asyncio.get_running_loop()
+    if _LOCK_LOOP is not loop or _FULL_MERGE_LOCK is None:
+        _FULL_MERGE_LOCK = asyncio.Lock()
+        _SESSION_LOCKS = {}
+        _LOCK_LOOP = loop
+        _full_wait_n = 0
 
 
 def _exclusive_lock() -> asyncio.Lock:
-    global _FULL_MERGE_LOCK
-    if _FULL_MERGE_LOCK is None:
-        _FULL_MERGE_LOCK = asyncio.Lock()
+    _bind_merge_locks()
+    assert _FULL_MERGE_LOCK is not None
     return _FULL_MERGE_LOCK
+
+
+def _session_lock(session_id: str) -> asyncio.Lock:
+    _bind_merge_locks()
+    cid = str(session_id or "").strip() or "_"
+    lock = _SESSION_LOCKS.get(cid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SESSION_LOCKS[cid] = lock
+    return lock
+
+
+def _emit_merge_progress(on_progress, payload: dict) -> None:
+    if not on_progress:
+        return
+    try:
+        on_progress(payload)
+    except Exception:
+        pass
+
+
+async def _run_with_merge_locks(mode: str, session_id: str, on_progress, coro_fn):
+    """先本群锁。全量再拿全机锁；扫新/翻页/搜索/附件名只占本群锁。"""
+    global _full_wait_n
+    sess = _session_lock(session_id)
+    full = _exclusive_lock()
+
+    async def run_body():
+        _emit_merge_progress(on_progress, {"step": "start", "hint": "正在拉起合并"})
+        return await coro_fn()
+
+    if sess.locked():
+        _emit_merge_progress(on_progress, {
+            "step": "wait",
+            "waitKind": "session",
+            "hint": "本群正在合并，排队中",
+        })
+    async with sess:
+        if mode != "full":
+            return await run_body()
+        entered_wait = False
+        if full.locked():
+            _full_wait_n += 1
+            entered_wait = True
+            ahead = _full_wait_n
+            _emit_merge_progress(on_progress, {
+                "step": "wait",
+                "waitKind": "full",
+                "queueAhead": ahead,
+                "hint": "其它群正在全量合并，前面还有 %d 个" % ahead,
+            })
+        try:
+            async with full:
+                if entered_wait:
+                    _full_wait_n = max(0, _full_wait_n - 1)
+                    entered_wait = False
+                return await run_body()
+        finally:
+            if entered_wait:
+                _full_wait_n = max(0, _full_wait_n - 1)
 
 
 async def _call_cpu(exclusive: bool, fn, /, *args, **kwargs):
@@ -379,19 +453,21 @@ def _merge_cache_stamp(session_id: str, start_date: str = "", end_date: str = ""
 def _get_merge_cache(stamp: str) -> dict | None:
     if not stamp:
         return None
-    hit = _MERGE_CACHE.get(stamp)
-    return hit[1] if hit else None
+    with _CACHE_LOCK:
+        hit = _MERGE_CACHE.get(stamp)
+        return hit[1] if hit else None
 
 
 def _put_merge_cache(stamp: str, payload: dict) -> None:
     if not stamp or not isinstance(payload, dict):
         return
-    _MERGE_CACHE[stamp] = (time.time(), payload)
-    if len(_MERGE_CACHE) <= _MERGE_CACHE_MAX:
-        return
-    ranked = sorted(_MERGE_CACHE.items(), key=lambda kv: kv[1][0])
-    for key, _row in ranked[: max(1, len(_MERGE_CACHE) - _MERGE_CACHE_MAX)]:
-        _MERGE_CACHE.pop(key, None)
+    with _CACHE_LOCK:
+        _MERGE_CACHE[stamp] = (time.time(), payload)
+        if len(_MERGE_CACHE) <= _MERGE_CACHE_MAX:
+            return
+        ranked = sorted(_MERGE_CACHE.items(), key=lambda kv: kv[1][0])
+        for key, _row in ranked[: max(1, len(_MERGE_CACHE) - _MERGE_CACHE_MAX)]:
+            _MERGE_CACHE.pop(key, None)
 
 
 def _sync_stamp(value: str) -> str:
@@ -462,11 +538,20 @@ def merge_groups(pairs: list) -> list:
     return out
 
 
-def merge_messages(batches: list, session_id: str = "") -> list:
+def merge_messages(batches: list, session_id: str = "", *, on_progress=None) -> list:
     buckets: dict[tuple, dict] = {}
     order: list[tuple] = []
     cid = str(session_id or "")
     n = 0
+    fused_total = 0
+    for msgs, src in batches or []:
+        if isinstance(src, dict):
+            fused_total += len(msgs or [])
+    if on_progress and fused_total:
+        try:
+            on_progress({"step": "fuse", "fused": 0, "fusedTotal": fused_total})
+        except Exception:
+            pass
     for msgs, src in batches:
         if not isinstance(src, dict):
             continue
@@ -513,6 +598,16 @@ def merge_messages(batches: list, session_id: str = "") -> list:
             n += 1
             if n % _MERGE_YIELD_EVERY == 0:
                 time.sleep(_MERGE_YIELD_SEC)
+                if on_progress:
+                    try:
+                        on_progress({"step": "fuse", "fused": n, "fusedTotal": fused_total})
+                    except Exception:
+                        pass
+    if on_progress:
+        try:
+            on_progress({"step": "fuse", "fused": n, "fusedTotal": fused_total})
+        except Exception:
+            pass
     out = [buckets[k] for k in order]
     out.sort(key=_msg_sort_key)
     return out
@@ -705,6 +800,99 @@ def slice_around(merged: list, *, limit: int = 80, around_id: str = "", around_t
     }
 
 
+def page_from_merged(
+    merged: list,
+    *,
+    offset: int = 0,
+    limit: int = 80,
+    tail: bool = False,
+    from_end: int = 0,
+    around_id: str = "",
+    around_time: str = "",
+    truncated_any: bool = False,
+    replicas: list | None = None,
+    display_name: str = "",
+    session_id: str = "",
+    read_mode: str = "local",
+) -> dict:
+    """从已合并列表切一页，给点开群 / 翻历史 / 缓存命中用。"""
+    items = merged if isinstance(merged, list) else []
+    around_id = str(around_id or "").strip()
+    around_time = str(around_time or "").strip()
+    want_around = bool(around_id or around_time)
+    off = max(0, int(offset or 0))
+    fe = max(0, int(from_end or 0))
+    window = bool(tail or fe)
+    cap = 2000 if (window or want_around) else 200
+    lim = max(1, min(int(limit or 80), cap))
+    replicas = list(replicas or [])
+    display = str(display_name or "")
+    cid = str(session_id or "")
+    base = {
+        "session_id": cid,
+        "replicas": replicas,
+        "display_name": display,
+        "readMode": read_mode,
+    }
+    if want_around:
+        sliced = slice_around(items, limit=lim, around_id=around_id, around_time=around_time)
+        if sliced:
+            page = items[sliced["start"]:sliced["end"]]
+            fe2 = int(sliced["from_end"] or 0)
+            out = dict(base)
+            out.update({
+                "items": page,
+                "count": len(page),
+                "total": len(items),
+                "offset": fe2,
+                "limit": lim,
+                "hasEarlier": sliced["start"] > 0,
+                "hasNewer": fe2 > 0,
+                "fromEnd": fe2,
+                "aroundHit": True,
+                "aroundIndex": sliced["hit"],
+            })
+            return out
+        window = True
+        fe = 0
+    if window:
+        end = len(items) - fe
+        if end < 0:
+            end = 0
+        start = max(0, end - lim)
+        page = items[start:end]
+        has_earlier = bool(truncated_any or start > 0)
+        out = dict(base)
+        out.update({
+            "items": page,
+            "count": len(page),
+            "total": fe + len(page) + (1 if has_earlier else 0),
+            "offset": fe,
+            "limit": lim,
+            "hasEarlier": has_earlier,
+            "hasNewer": fe > 0,
+            "fromEnd": fe,
+            "aroundHit": False,
+            "aroundIndex": 0,
+        })
+        return out
+    page = items[off: off + lim]
+    out = dict(base)
+    out.update({
+        "items": page,
+        "count": len(page),
+        "total": len(items),
+        "offset": off,
+        "limit": lim,
+        "hasEarlier": off + lim < len(items),
+        "hasNewer": off > 0,
+        "fromEnd": 0,
+        "aroundHit": False,
+        "aroundIndex": 0,
+    })
+    return out
+
+
 async def list_merged_messages(
     session_id: str,
     *,
@@ -719,40 +907,117 @@ async def list_merged_messages(
     around_id: str = "",
     around_time: str = "",
     exclusive: bool = False,
+    on_progress=None,
+    after_cursor: str = "",
 ) -> dict:
+    from . import wecom_local as L
+    from .wecom_full_merge import run_local_merge_async
+
+    cid = str(session_id or "").strip()
+    if not cid:
+        raise WecomError("BAD_REQUEST", "缺少 session_id")
+    if not L.available():
+        raise WecomError("NO_LOCAL", "本地聊天不可用")
     around_id = str(around_id or "").strip()
     around_time = str(around_time or "").strip()
-    use_slot = bool(exclusive and full and not around_id and not around_time)
-    if use_slot:
-        async with _exclusive_lock():
-            return await _list_merged_messages_body(
-                session_id,
-                source_id=source_id,
-                start_date=start_date,
-                end_date=end_date,
+    after_cursor = str(after_cursor or "").strip()
+    want = str(source_id or "").strip()
+    merge_stamp = _merge_cache_stamp(cid, start_date, end_date, want)
+    if (not after_cursor) and merge_stamp:
+        cached = _get_merge_cache(merge_stamp)
+        if cached:
+            packed = {
+                "items": list(cached.get("items") or []),
+                "count": int(cached.get("count") or 0),
+                "total": int(cached.get("total") or 0),
+                "limit": int(cached.get("limit") or 0),
+                "session_id": cid,
+                "replicas": list(cached.get("replicas") or []),
+                "display_name": str(cached.get("display_name") or ""),
+                "readMode": str(cached.get("readMode") or "local"),
+                "fromCache": True,
+            }
+            if full and not around_id and not around_time:
+                packed.update({
+                    "offset": 0,
+                    "hasEarlier": False,
+                    "hasNewer": False,
+                    "fromEnd": 0,
+                    "aroundHit": False,
+                    "aroundIndex": 0,
+                })
+                return packed
+            paged = page_from_merged(
+                packed["items"],
                 offset=offset,
                 limit=limit,
                 tail=tail,
-                full=full,
                 from_end=from_end,
                 around_id=around_id,
                 around_time=around_time,
-                exclusive=True,
+                replicas=packed["replicas"],
+                display_name=packed["display_name"],
+                session_id=cid,
             )
-    return await _list_merged_messages_body(
-        session_id,
-        source_id=source_id,
-        start_date=start_date,
-        end_date=end_date,
-        offset=offset,
-        limit=limit,
-        tail=tail,
-        full=full,
-        from_end=from_end,
-        around_id=around_id,
-        around_time=around_time,
-        exclusive=False,
-    )
+            paged["fromCache"] = True
+            return paged
+
+    if after_cursor:
+        mode = "after_cursor"
+    elif full and not around_id and not around_time:
+        mode = "full"
+    else:
+        mode = "page"
+
+    async def _spawn():
+        if (not after_cursor) and merge_stamp:
+            cached = _get_merge_cache(merge_stamp)
+            if cached and mode == "full":
+                return {
+                    "items": list(cached.get("items") or []),
+                    "count": int(cached.get("count") or 0),
+                    "total": int(cached.get("total") or 0),
+                    "offset": 0,
+                    "limit": int(cached.get("limit") or 0),
+                    "session_id": cid,
+                    "replicas": list(cached.get("replicas") or []),
+                    "display_name": str(cached.get("display_name") or ""),
+                    "readMode": str(cached.get("readMode") or "local"),
+                    "hasEarlier": False,
+                    "hasNewer": False,
+                    "fromEnd": 0,
+                    "aroundHit": False,
+                    "aroundIndex": 0,
+                    "fromCache": True,
+                }
+        data = await run_local_merge_async(
+            cid,
+            mode=mode,
+            source_id=want,
+            start_date=start_date,
+            end_date=end_date,
+            after_cursor=after_cursor,
+            offset=offset,
+            limit=limit,
+            tail=tail,
+            from_end=from_end,
+            around_id=around_id,
+            around_time=around_time,
+            on_progress=on_progress,
+        )
+        if mode == "full" and merge_stamp and isinstance(data, dict):
+            _put_merge_cache(merge_stamp, {
+                "items": list(data.get("items") or []),
+                "count": int(data.get("count") or 0),
+                "total": int(data.get("total") or 0),
+                "limit": int(data.get("limit") or 0),
+                "replicas": list(data.get("replicas") or []),
+                "display_name": str(data.get("display_name") or ""),
+                "readMode": str(data.get("readMode") or "local"),
+            })
+        return data
+
+    return await _run_with_merge_locks(mode, cid, on_progress, _spawn)
 
 
 async def _list_merged_messages_body(
@@ -1227,6 +1492,7 @@ async def list_messages(
 
 async def search(q: str, *, source_id: str = "", session_id: str = "", limit: int = 50) -> dict:
     from . import wecom_local as L
+    from .wecom_full_merge import run_local_merge_async
     qn = str(q or "").strip()
     if not qn:
         raise WecomError("BAD_REQUEST", "请输入关键词")
@@ -1234,13 +1500,21 @@ async def search(q: str, *, source_id: str = "", session_id: str = "", limit: in
         lim_in = int(limit or 0)
     except (TypeError, ValueError):
         lim_in = 50
-    if L.available() and str(session_id or "").strip():
-        rows = await asyncio.to_thread(
-            L.search_session, qn, str(session_id).strip(),
-            source_id=str(source_id or ""), limit=lim_in,
-        )
-        items = [_normalize_msg(dict(x)) for x in rows if isinstance(x, dict)]
-        return {"items": items, "count": len(items), "q": qn, "readMode": "local"}
+    cid = str(session_id or "").strip()
+    if cid:
+        if not L.available():
+            raise WecomError("NO_LOCAL", "本地聊天不可用")
+
+        async def _spawn():
+            return await run_local_merge_async(
+                cid,
+                mode="search",
+                source_id=str(source_id or ""),
+                q=qn,
+                limit=lim_in,
+            )
+
+        return await _run_with_merge_locks("search", cid, None, _spawn)
     remote_limit = 5000 if lim_in <= 0 else max(1, min(lim_in, 2000))
     params = {"q": qn[:80], "limit": remote_limit}
     if source_id:
@@ -1258,6 +1532,36 @@ async def search(q: str, *, source_id: str = "", session_id: str = "", limit: in
     items = data.get("data") if isinstance(data.get("data"), list) else []
     items = [_normalize_msg(dict(x)) for x in items if isinstance(x, dict)]
     return {"items": items, "count": int(data.get("count") or len(items)), "q": qn}
+
+
+async def lookup_message_filename(source_id: str, session_id: str, message_id: int) -> str:
+    """按消息号查附件名，读盘在合并子进程里。"""
+    from . import wecom_local as L
+    from .wecom_full_merge import run_local_merge_async
+
+    cid = str(session_id or "").strip()
+    try:
+        mid = int(message_id or 0)
+    except (TypeError, ValueError):
+        return ""
+    if not cid or mid <= 0:
+        return ""
+    if not L.available():
+        return ""
+
+    async def _spawn():
+        return await run_local_merge_async(
+            cid,
+            mode="filename",
+            source_id=str(source_id or ""),
+            message_id=mid,
+        )
+
+    try:
+        data = await _run_with_merge_locks("filename", cid, None, _spawn)
+    except WecomError:
+        return ""
+    return str((data or {}).get("filename") or "")
 
 
 def _filename_from_cd(cd: str, fallback: str = "") -> str:
